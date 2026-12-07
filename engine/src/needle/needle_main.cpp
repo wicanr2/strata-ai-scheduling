@@ -11,7 +11,7 @@
 //         READY <max_seq>
 //   請求  RESET                                   清空序列 → OK 0
 //         TRUNC <n>                               截斷到前 n 個 token（重用工具清單前綴）→ OK <n>
-//         FEED [top=K] [dump=<路徑前綴>] <id,id,…>  接在序列後面做前向 → R len=<長度> top=<id>:<logit>,… ms=<前向毫秒>
+//         FEED [top=K] [dump=<路徑前綴>] <id,id,…>  接在序列後面做前向 → R len=<長度> top=<id>:<logit>,… lse=<logsumexp> ms=<前向毫秒>
 //         CONF                                    信心頭對目前整段序列打分 → C len=<長度> logit=<x> conf=<sigmoid(x)> ms=<毫秒>
 //         失敗時 ERR <原因>
 //   其他  QUIT
@@ -174,7 +174,7 @@ void handle(strata::needle::Model& m, const std::string& line) {
         std::snprintf(buf, sizeof buf, "%s%d:%.9g", i ? "," : "", st.top[i].first, st.top[i].second);
         s += buf;
     }
-    std::snprintf(buf, sizeof buf, " ms=%.3f", st.ms);
+    std::snprintf(buf, sizeof buf, " lse=%.9g ms=%.3f", static_cast<double>(st.lse), st.ms);
     proto(s + buf);
 }
 

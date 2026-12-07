@@ -809,6 +809,13 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     std::iota(idx.begin(), idx.end(), 0);
     const int K = std::max(1, std::min(topk, V));
     std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return last[a] > last[b] || (last[a] == last[b] && a < b); });
+    {
+        float mx = last[0];
+        for (int i = 1; i < V; ++i) mx = std::max(mx, last[i]);
+        double s = 0;
+        for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(last[i] - mx));
+        out.lse = mx + static_cast<float>(std::log(s));
+    }
     out.top.clear();
     for (int i = 0; i < K; ++i) out.top.emplace_back(idx[static_cast<size_t>(i)], last[idx[static_cast<size_t>(i)]]);
     out.length = length();

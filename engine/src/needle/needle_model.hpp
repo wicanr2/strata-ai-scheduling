@@ -31,6 +31,7 @@ struct Config {
 
 struct Step {
     std::vector<std::pair<int, float>> top;  // 最後一個位置 logits 的前 K 名
+    float lse = 0;                           // 最後一個位置 logits 的 logsumexp（全詞表），token 機率 = exp(logit − lse)
     int length = 0;                          // 前向後的序列長度
     double ms = 0;
 };

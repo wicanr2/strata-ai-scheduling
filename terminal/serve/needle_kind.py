@@ -80,12 +80,12 @@ def feed_line(ids, top: int = 1, dump: str | None = None) -> str:
 
 
 def parse_reply(line: str):
-    """R len=<n> top=<id>:<logit>,... ms=<毫秒> → (n, [(id, logit)], ms)。ERR 行丟 RuntimeError。"""
+    """R len=<n> top=<id>:<logit>,... lse=<x> ms=<毫秒> → (n, [(id, logit)], ms, lse)。沒有 lse 時為 None。ERR 行丟 RuntimeError。"""
     if not line.startswith("R "):
         raise RuntimeError(f"engine: {line}")
     kv = dict(p.split("=", 1) for p in line.split()[1:])
     top = [(int(t.split(":")[0]), float(t.split(":")[1])) for t in kv["top"].split(",")]
-    return int(kv["len"]), top, float(kv["ms"])
+    return int(kv["len"]), top, float(kv["ms"]), (float(kv["lse"]) if "lse" in kv else None)
 
 
 def parse_conf(line: str):

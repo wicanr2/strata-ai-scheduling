@@ -44,7 +44,8 @@ class NeedleKindTest(unittest.TestCase):
     def test_feed_and_reply(self):
         self.assertEqual(nk.feed_line([5, 6]), "FEED 5,6")
         self.assertEqual(nk.feed_line([5], top=3, dump="/w/x"), "FEED top=3 dump=/w/x 5")
-        self.assertEqual(nk.parse_reply("R len=7 top=10:1.5,3:-2 ms=4.25"), (7, [(10, 1.5), (3, -2.0)], 4.25))
+        self.assertEqual(nk.parse_reply("R len=7 top=10:1.5,3:-2 ms=4.25"), (7, [(10, 1.5), (3, -2.0)], 4.25, None))
+        self.assertEqual(nk.parse_reply("R len=7 top=10:1.5 lse=2.5 ms=4.25"), (7, [(10, 1.5)], 4.25, 2.5))
         with self.assertRaises(RuntimeError):
             nk.parse_reply("ERR token id out of range: 9999")
 

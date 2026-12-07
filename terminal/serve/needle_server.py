@@ -8,8 +8,11 @@
     GET  /v1/models      OpenAI 式模型清單
     POST /v1/tool_call   {"tools": [...] 或 JSON 字串, "query": "...", "system": 可省, "max_new_tokens": 可省（256）,
                           "return_ids": 可省, "no_cache": 可省（true 時不重用前綴）, "confidence": 可省（預設 true）}
-                         回 {"model", "text", "calls", "stop", "confidence", "confidence_logit", "usage", "timing"}；
-                         calls 解析失敗為 null；引擎沒有信心頭或請求關閉時 confidence 為 null
+                         回 {"model", "text", "calls", "stop", "confidence", "confidence_logit", "call_probability", "usage", "timing"}；
+                         calls 解析失敗為 null；引擎沒有信心頭或請求關閉時 confidence 為 null。
+                         confidence 只來自信心頭。call_probability 是 <tool_call> 到 </tool_call>（含兩端標記）每個 token
+                         貪婪機率的乘積；3.2.0 取信心頭與「呼叫的解碼機率」較小者，其解碼機率的定義未公開，這裡不合併。
+                         return_ids 時另回每個生成 token 的 log 機率 gen_logprobs
 
 用法：
     python -m serve.needle_server --engine <strata-needle> --model <needle3.cact> [--threads 4] [--host 127.0.0.1] [--port 8097]
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import sys
 import threading
@@ -44,6 +48,8 @@ class NeedleService:
         if self.im_end is None:
             raise ValueError(f"{model}: {needle_kind.IM_END} is not in the vocabulary")
         self.stops = {self.tok.eos_id: "eos", self.im_end: "im_end"}
+        self.tc_start = self.tok.token_id(needle_kind.TOOL_CALL_START)
+        self.tc_end = self.tok.token_id(needle_kind.TOOL_CALL_END)
         self.name = name or pathlib.Path(model).stem
         self.load_s = time.monotonic() - t0
         self.engine = Engine([engine_exe, "--serve", "--model", model, "--threads", str(threads)])
@@ -53,14 +59,14 @@ class NeedleService:
         self.has_conf = self.engine.info.get("confidence") == "1"
 
     def _feed(self, ids):
-        n, top, ms = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids)))
+        n, top, ms, lse = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids)))
         self.cur += ids
         if n != len(self.cur):
             msg = f"engine length {n} != server length {len(self.cur)}"
             self.cur = []
             self.engine.request("RESET")
             raise RuntimeError(msg)
-        return top[0][0], ms
+        return top[0][0], ms, (top[0][1] - lse if lse is not None else None)
 
     def tool_call(self, body: dict) -> dict:
         tools, query, system, max_new = needle_kind.check_body(body)
@@ -78,30 +84,37 @@ class NeedleService:
                 self.engine.request("RESET")
                 raise RuntimeError(f"engine: {reply}")
             self.cur = self.cur[:keep]
-        nxt, prefill_ms = self._feed(prompt_ids[keep:])
-        gen, decode_ms, stop = [], 0.0, "max_new"
+        nxt, prefill_ms, lp = self._feed(prompt_ids[keep:])
+        gen, lps, decode_ms, stop = [], [], 0.0, "max_new"
         while True:
             gen.append(nxt)
+            lps.append(lp)
             if nxt in self.stops:
                 stop = self.stops[nxt]
                 break
             if len(gen) >= max_new:
                 break
-            nxt, ms = self._feed([nxt])
+            nxt, ms, lp = self._feed([nxt])
             decode_ms += ms
         conf = conf_logit = None
         conf_ms = 0.0
         if self.has_conf and body.get("confidence", True):
             if stop == "im_end":  # 與 JAX 參考相同：打分的序列含 <|im_end|>
-                _, ms = self._feed([nxt])
+                _, ms, _ = self._feed([nxt])
                 decode_ms += ms
             n, conf_logit, conf, conf_ms = needle_kind.parse_conf(self.engine.request("CONF"))
             if n != len(self.cur):
                 raise RuntimeError(f"engine length {n} != server length {len(self.cur)}")
         t2 = time.perf_counter()
         text = self.tok.decode([t for t in gen if t not in self.stops])
+        call_lp = None
+        if self.tc_start in gen and self.tc_end in gen and None not in lps:
+            s, e = gen.index(self.tc_start), gen.index(self.tc_end)
+            if s < e:
+                call_lp = sum(lps[s:e + 1])
         out = {"model": self.name, "text": text, "calls": needle_kind.parse_calls(text), "stop": stop,
                "confidence": None if conf is None else round(conf, 6), "confidence_logit": None if conf_logit is None else round(conf_logit, 6),
+               "call_probability": None if call_lp is None else round(math.exp(call_lp), 6),
                "usage": {"input_tokens": len(prompt_ids), "output_tokens": len(gen), "reused_prefix_tokens": keep},
                "timing": {"tokenize_ms": round(tok_ms, 3), "engine_prefill_ms": round(prefill_ms, 3),
                           "engine_decode_ms": round(decode_ms, 3), "engine_confidence_ms": round(conf_ms, 3),
@@ -109,6 +122,7 @@ class NeedleService:
                           "total_ms": round((time.perf_counter() - t_all) * 1000, 3)}}
         if body.get("return_ids"):
             out["prompt_ids"], out["gen_ids"] = prompt_ids, gen
+            out["gen_logprobs"] = [None if x is None else round(x, 6) for x in lps]
         return out
 
 

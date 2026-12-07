@@ -1006,6 +1006,12 @@ if(STRATA_BUILD_NEEDLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/needle/CMakeL
   add_subdirectory(src/needle needle)
 endif()
 
+# ---- strata-gemma4：Gemma 4 E4B 文字部分（System 2 底座，CUDA）。預設關閉；也可獨立建置：`cmake -S engine/src/gemma4 -B build-gemma4` ----
+option(STRATA_BUILD_GEMMA4 "Build strata-gemma4: Gemma 4 E4B text engine (CUDA)" OFF)
+if(STRATA_BUILD_GEMMA4 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gemma4/CMakeLists.txt")
+  add_subdirectory(src/gemma4 gemma4)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)

@@ -8,7 +8,7 @@
 端點：
     GET  /health                 {"status": "ok", "engine": INFO 行的欄位, "slots": 各序列狀態}
     GET  /v1/models              底座與各 LoRA（LoRA 的 parent 是底座），名稱即請求的 model
-    POST /v1/chat/completions    messages（純文字，見 gemma4_kind.render_chat）、model、max_tokens／max_completion_tokens、
+    POST /v1/chat/completions    messages（見 gemma4_kind.render_chat）、tools、tool_choice（只收 "auto"）、model、max_tokens／max_completion_tokens、
                                  temperature、top_p、top_k、seed、stop、stream、stream_options.include_usage、
                                  skip_special_tokens（預設 true）、return_token_ids（另回 prompt_token_ids、token_ids）、
                                  cvec、cvec_scale（控制向量，見下）
@@ -26,7 +26,9 @@
     DELETE /v1/cvecs/<名稱>       卸除控制向量；有進行中的請求用它時回 409
 控制向量加在指定層的輸出上（含 layer_output_scale），倍率為 cvec_scale（預設 1），prompt 與生成的每個位置都加。
 取樣欄位省略時用 generation_config.json 的預設（temperature 1.0、top_k 64、top_p 0.95）；temperature 0 為貪婪。
-n 只支援 1；logprobs、tools 不支援。
+有 tools 時，回應的 message 帶 tool_calls（arguments 為 JSON 字串）、content（工具呼叫以外的文字，沒有則為 null）與 reasoning_content（思考段，有才帶），
+finish_reason 為 tool_calls；工具呼叫解析失敗時原文留在 content，另帶 tool_call_error。有 tools 時不支援串流。
+n 只支援 1；logprobs、response_format 不支援。
 
 用法：
     python -m serve.gemma4_server --engine <strata-gemma4> --model <BF16 GGUF> --tokenizer <tokenizer.json>
@@ -73,8 +75,9 @@ class JobError(Exception):
 
 
 class Req:
-    def __init__(self, prompt_ids, key, max_tokens, sp, stops, skip_special):
+    def __init__(self, prompt_ids, key, max_tokens, sp, stops, skip_special, tools=False):
         self.prompt_ids = prompt_ids
+        self.tools = tools
         self.key = key  # (lora, cvec, cscale)
         self.max_tokens = max_tokens
         self.sp = sp
@@ -172,7 +175,7 @@ class Gemma4Service:
         if chat:
             if body.get("chat_template_kwargs") or body.get("add_generation_prompt") is False:
                 raise gk.BadRequest("chat_template_kwargs / add_generation_prompt=false are not supported")
-            return self.tok.encode(gk.render_chat(body.get("messages")))
+            return self.tok.encode(gk.render_chat(body.get("messages"), tools=body.get("tools")))
         p = body.get("prompt")
         if not isinstance(p, str) or not p:
             raise gk.BadRequest("prompt must be a non-empty string")
@@ -181,9 +184,16 @@ class Gemma4Service:
     def build(self, body: dict, chat: bool) -> Req:
         if body.get("n", 1) != 1:
             raise gk.BadRequest("only n=1 is supported")
-        for k in ("tools", "tool_choice", "logprobs", "top_logprobs", "response_format"):
+        for k in ("logprobs", "top_logprobs", "response_format"):
             if body.get(k):
                 raise gk.BadRequest(f"{k} is not supported")
+        tools = bool(body.get("tools"))
+        if body.get("tools") is not None and not chat:
+            raise gk.BadRequest("tools need /v1/chat/completions")
+        if body.get("tool_choice") not in (None, "auto"):
+            raise gk.BadRequest("only tool_choice \"auto\" is supported")
+        if tools and body.get("stream"):
+            raise gk.BadRequest("stream with tools is not supported")
         prompt_ids = self.prompt_of(body, chat)
         key = self.key_of(body)
         room = self.engine.max_len - len(prompt_ids)
@@ -200,7 +210,7 @@ class Gemma4Service:
         if not isinstance(stops, list) or not all(isinstance(s, str) and s for s in stops) or len(stops) > 16:
             raise gk.BadRequest("bad stop")
         skip = body.get("skip_special_tokens", True)
-        return Req(prompt_ids, key, mt, gk.sampling(body), stops, bool(skip))
+        return Req(prompt_ids, key, mt, gk.sampling(body), stops, bool(skip), tools)
 
     def submit(self, r: Req):
         with self.cv:
@@ -585,6 +595,23 @@ class Gemma4Service:
         return {"object": "list", "data": data, "lora_gpu_mib": float(f.get("lora_gpu_mib", "nan"))}
 
     # ------------------------------------------------------------ 輸出
+    def chat_message(self, r: Req) -> dict:
+        """完成的請求 → OpenAI 的 assistant message；有 tools 時解析工具呼叫"""
+        if not r.tools:
+            return {"role": "assistant", "content": r.text}
+        ids = [t for t in r.gen if t not in gk.STOP_IDS]
+        p = gk.parse_output(ids, lambda x, skip: self.tok.decode(x, skip_special_tokens=skip))
+        content = self.tok.decode(p["content_ids"], skip_special_tokens=r.skip_special)
+        m = {"role": "assistant", "content": content if (content.strip() or not p["tool_calls"]) else None}
+        if p["tool_calls"]:
+            m["tool_calls"] = [{"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                                "function": {"name": n, "arguments": json.dumps(a, ensure_ascii=False)}} for n, a in p["tool_calls"]]
+        if p["reasoning"]:
+            m["reasoning_content"] = p["reasoning"]
+        if p["error"]:
+            m["tool_call_error"] = p["error"]
+        return m
+
     def usage(self, r: Req) -> dict:
         return {"prompt_tokens": len(r.prompt_ids), "completion_tokens": len(r.gen), "total_tokens": len(r.prompt_ids) + len(r.gen)}
 
@@ -700,7 +727,9 @@ def make_handler(svc: Gemma4Service):
                 return
             choice = {"index": 0, "finish_reason": r.finish}
             if chat:
-                choice["message"] = {"role": "assistant", "content": r.text}
+                choice["message"] = svc.chat_message(r)
+                if choice["message"].get("tool_calls"):
+                    choice["finish_reason"] = "tool_calls"
             else:
                 choice["text"] = r.text
             out = {"id": rid, "object": "chat.completion" if chat else "text_completion", "created": created, "model": svc.model_name(r),

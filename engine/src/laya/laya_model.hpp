@@ -31,7 +31,9 @@ class Model {
 public:
     Model();
     ~Model();
-    bool load(const std::string& path, int threads, std::string& err);
+    // f32_weights：矩陣在載入時轉成 FP32 私有副本（不再與其他行程共用 mmap 頁），GEMM 不必每次轉換
+    bool load(const std::string& path, int threads, std::string& err, bool f32_weights = false);
+    bool f32_weights() const;
     const Config& cfg() const;
     int threads() const;
     std::string weight_type() const;  // 矩陣在檔案裡的型別，例如 F16

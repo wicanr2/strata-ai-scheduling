@@ -56,6 +56,8 @@ struct Model::Impl {
     std::vector<HeadLayer> head;
     std::vector<float> sc_ln_w, sc_ln_b;
     Lin sc1, sc2, act1, act2;
+    bool f32 = false;                                        // 矩陣轉成 FP32 私有副本
+    std::vector<std::shared_ptr<std::vector<float>>> owned;  // 私有副本的儲存
 
     const TensorInfo& tensor(const std::string& name) {
         const TensorInfo* t = f->find(name);
@@ -91,6 +93,14 @@ struct Model::Impl {
         Lin l;
         l.w.p = f->tensor_data(t);
         l.w.type = t.type == kBF16 ? cpu::WType::BF16 : t.type == kF16 ? cpu::WType::F16 : cpu::WType::F32;
+        if (f32 && t.type != kF32) {
+            auto buf = std::make_shared<std::vector<float>>(static_cast<size_t>(out) * in);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(l.w.p);
+            for (size_t i = 0; i < buf->size(); ++i) (*buf)[i] = t.type == kBF16 ? cpu::bf16_to_f32(src[i]) : cpu::f16_to_f32(src[i]);
+            owned.push_back(buf);
+            l.w.p = buf->data();
+            l.w.type = cpu::WType::F32;
+        }
         l.w.ld = in;
         l.out = out;
         l.in = in;
@@ -204,8 +214,11 @@ const Config& Model::cfg() const { return p_->c; }
 int Model::threads() const { return p_->pool ? p_->pool->size() : 0; }
 std::string Model::weight_type() const { return p_->enc.empty() ? std::string("?") : p_->tensor("encoder.layers.0.attn.Wqkv.weight").type_name(); }
 
-bool Model::load(const std::string& path, int threads, std::string& err) {
+bool Model::f32_weights() const { return p_->f32; }
+
+bool Model::load(const std::string& path, int threads, std::string& err, bool f32_weights) {
     try {
+        p_->f32 = f32_weights;
         p_->f = std::make_unique<GgufFile>(path);
         p_->load_cfg();
         p_->load_weights();

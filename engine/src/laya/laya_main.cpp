@@ -2,11 +2,12 @@
 //
 // 用法：
 //   strata-laya --info MODEL.gguf --kv
-//   strata-laya --serve --model MODEL.gguf [--threads N]
-//   strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N]
+//   strata-laya --serve --model MODEL.gguf [--threads N] [--f32-weights]
+//   strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights]
+//   --f32-weights：矩陣載入時轉成 FP32 私有副本（INFO 的 weights=private-f32），不再與其他行程共用 mmap 頁
 //
 // 協定（每行一筆，與其他 Strata 引擎相同的行格式；Laya 不生成 token，改用 SCORE）：
-//   啟動  INFO engine=strata-laya-0 arch=laya layers=N hidden=N heads=N vocab=N max_len=N head_layers=N actions=N threads=N weights=mmap-<型別> revision=<HF revision>
+//   啟動  INFO engine=strata-laya-0 arch=laya layers=N hidden=N heads=N vocab=N max_len=N head_layers=N actions=N threads=N weights=mmap-<型別>|private-f32 revision=<HF revision>
 //         READY <max_len>
 //   請求  SCORE qtype=<0 choice|1 score|2 noul> markers=<選項 [MASK] 位置,...> [dump=<路徑前綴>] <id,id,...>
 //   回應  R logits=<每個選項的 logit,...> act=<回答機率>,<升級機率> ms=<前向毫秒>
@@ -134,17 +135,17 @@ bool handle(strata::laya::Model& m, const std::string& line) {
     return true;
 }
 
-int serve(const std::string& path, int threads) {
+int serve(const std::string& path, int threads, bool f32) {
     strata::laya::Model m;
     std::string err;
-    if (!m.load(path, threads, err)) {
+    if (!m.load(path, threads, err, f32)) {
         proto("ERR load: " + err);
         return 1;
     }
     const auto& c = m.cfg();
     char buf[512];
     std::snprintf(buf, sizeof buf, "INFO engine=strata-laya-0 arch=laya layers=%d hidden=%d heads=%d vocab=%d max_len=%d head_layers=%d actions=%d threads=%d weights=%s revision=%s",
-                  c.layers, c.hidden, c.heads, c.vocab, c.max_len, c.head_layers, c.actions, m.threads(), ("mmap-" + m.weight_type()).c_str(), c.revision.c_str());
+                  c.layers, c.hidden, c.heads, c.vocab, c.max_len, c.head_layers, c.actions, m.threads(), (m.f32_weights() ? std::string("private-f32") : "mmap-" + m.weight_type()).c_str(), c.revision.c_str());
     proto(buf);
     proto("READY " + std::to_string(c.max_len));
     std::string line;
@@ -158,10 +159,10 @@ int serve(const std::string& path, int threads) {
 }
 
 // 以合成輸入量前向時間：L 個 token、K 個選項，第一次為暖機不計
-int bench(const std::string& path, int threads, int len, int options, int iters) {
+int bench(const std::string& path, int threads, int len, int options, int iters, bool f32) {
     strata::laya::Model m;
     std::string err;
-    if (!m.load(path, threads, err)) {
+    if (!m.load(path, threads, err, f32)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
@@ -186,15 +187,15 @@ int bench(const std::string& path, int threads, int len, int options, int iters)
         if (i > 0) t.push_back(r.ms);
     }
     std::sort(t.begin(), t.end());
-    std::printf("len=%d options=%d threads=%d iters=%d median_ms=%.3f min_ms=%.3f max_ms=%.3f\n", len, options, threads, iters, t[t.size() / 2], t.front(), t.back());
+    std::printf("len=%d options=%d threads=%d iters=%d median_ms=%.3f min_ms=%.3f max_ms=%.3f weights=%s\n", len, options, threads, iters, t[t.size() / 2], t.front(), t.back(), m.f32_weights() ? "private-f32" : ("mmap-" + m.weight_type()).c_str());
     return 0;
 }
 
 int usage() {
     std::fprintf(stderr,
                  "strata-laya --info MODEL.gguf --kv\n"
-                 "strata-laya --serve --model MODEL.gguf [--threads N]\n"
-                 "strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N]\n");
+                 "strata-laya --serve --model MODEL.gguf [--threads N] [--f32-weights]\n"
+                 "strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights]\n");
     return 2;
 }
 
@@ -202,7 +203,7 @@ int usage() {
 
 int main(int argc, char** argv) {
     std::string info_path, model, bench_path;
-    bool serve_mode = false;
+    bool serve_mode = false, f32 = false;
     long long threads = 8, len = 256, options = 3, iters = 20;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -216,6 +217,7 @@ int main(int argc, char** argv) {
         if (a == "--info") info_path = val();
         else if (a == "--kv") {}
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--f32-weights") f32 = true;
         else if (a == "--model") model = val();
         else if (a == "--bench") bench_path = val();
         else if (a == "--threads") num(threads, 1, 256);
@@ -225,7 +227,7 @@ int main(int argc, char** argv) {
         else return usage();
     }
     if (!info_path.empty()) return info(info_path);
-    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(options), static_cast<int>(iters));
-    if (serve_mode && !model.empty()) return serve(model, static_cast<int>(threads));
+    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(options), static_cast<int>(iters), f32);
+    if (serve_mode && !model.empty()) return serve(model, static_cast<int>(threads), f32);
     return usage();
 }

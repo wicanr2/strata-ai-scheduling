@@ -83,6 +83,20 @@ class Engine:
             self.p.stdin.flush()
             return self._next(self.reply_timeout, "reply")
 
+    def request_lines(self, line: str, n: int) -> list[str]:
+        """送一行請求、讀 n 行回應（strata-gemma4 的 BATCH 每段回一行）；第一行是 ERR 時只回那一行。"""
+        with self.lock:
+            if self.p.poll() is not None:
+                raise RuntimeError(f"engine is not running (code {self.p.returncode})")
+            self.p.stdin.write(line + "\n")
+            self.p.stdin.flush()
+            out = [self._next(self.reply_timeout, "reply")]
+            if out[0].startswith("ERR"):
+                return out
+            while len(out) < n:
+                out.append(self._next(self.reply_timeout, "reply"))
+            return out
+
     def close(self):
         with self.lock:
             if self.p.poll() is None:

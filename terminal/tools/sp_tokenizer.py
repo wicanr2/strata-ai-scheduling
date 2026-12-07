@@ -12,7 +12,7 @@ Laya 多語版（mmBERT，256,000 片）與 Gemma 4 E4B（262,144 片）都屬�
 
 語意對照 HF tokenizers 0.23（tokenizers/src/tokenizer/added_vocabulary.rs、normalizer.rs 的 split、
 pre_tokenizers/metaspace.rs、models/bpe/word.rs 的 merge_all），逐 id 對拍見 ada/tools/sp_tokenizer_parity.py（實驗 repo）。
-只做編碼；Laya 不需要解碼。
+另有解碼（Gemma 4 伺服器用；Laya 只用編碼）。
 """
 from __future__ import annotations
 
@@ -122,7 +122,16 @@ class SpTokenizer:
         self.added_raw = self._index([a for a in self.added if not a.get("normalized")])
         self.added_norm = self._index([a for a in self.added if a.get("normalized")])
         self.special = {a["content"]: a["id"] for a in self.added if a.get("special")}
+        self.special_ids = frozenset(self.special.values())
         self._cache: dict[str, list[int]] = {}
+        # 解碼：id -> 片段（added token 覆蓋同 id 的詞表項）。decoder 只支援 Replace（字串樣式）、ByteFallback、Fuse；
+        # 其他元件不在建構時拒絕（只編碼的 Laya 用不到解碼），呼叫 decode 時才拒絕
+        self.id_to_piece: dict[int, str] = {i: s for s, i in self.vocab.items()}
+        for a in self.added:
+            self.id_to_piece[a["id"]] = a["content"]
+        self.decoders = self._flatten_decoder(tj.get("decoder"))
+        self.decoder_unsupported = next((d["type"] for d in self.decoders if d["type"] not in ("Replace", "ByteFallback", "Fuse")
+                                         or (d["type"] == "Replace" and set(d["pattern"]) != {"String"})), None)
 
     @staticmethod
     def _index(tokens: list[dict]) -> dict[str, list[dict]]:
@@ -142,6 +151,17 @@ class SpTokenizer:
             out = []
             for n in node[key]:
                 out += SpTokenizer._flatten(n, what)
+            return out
+        return [node]
+
+    @staticmethod
+    def _flatten_decoder(node) -> list[dict]:
+        if node is None:
+            return []
+        if node.get("type") == "Sequence":
+            out = []
+            for n in node["decoders"]:
+                out += SpTokenizer._flatten_decoder(n)
             return out
         return [node]
 
@@ -320,6 +340,69 @@ class SpTokenizer:
 
     def encode_batch(self, texts: Iterable[str]) -> list[list[int]]:
         return [self.encode(t) for t in texts]
+
+    # ---------------------------------------------------------------- 解碼
+    def decode(self, ids: Iterable[int], skip_special_tokens: bool = False) -> str:
+        """等同 HF `tokenizer.decode(ids, skip_special_tokens=...)`（tokenizers 的 decoder 鏈：Replace、ByteFallback、Fuse）。
+
+        skip_special_tokens 只略過 special 的 added token。added token 以原文輸出、不經 decoder 鏈，
+        前後的一般 token 各自經過 decoder 鏈；與 HF 的對拍見實驗 repo 的 ada/tools/gemma4_tokenizer_parity.py。
+        """
+        if self.decoder_unsupported:
+            raise Unsupported(f"decoder {self.decoder_unsupported}")
+        pieces: list[tuple[str, bool]] = []  # (片段, 是否為 added token)
+        added_ids = {a["id"] for a in self.added}
+        for i in ids:
+            if skip_special_tokens and i in self.special_ids:
+                continue
+            p = self.id_to_piece.get(i)
+            if p is None:
+                raise ValueError(f"token id {i} is outside the vocabulary")
+            pieces.append((p, i in added_ids))
+        out: list[str] = []
+        run: list[tuple[str, bool]] = []
+        for p, added in pieces + [("", True)]:
+            if added:
+                if run:
+                    out.append(self._decode_chain([x for x, _ in run]))
+                    run = []
+                out.append(p)
+            else:
+                run.append((p, added))
+        return "".join(out)
+
+    def _decode_chain(self, tokens: list[str]) -> str:
+        for d in self.decoders:
+            t = d["type"]
+            if t == "Replace":
+                pat = _str_pattern(d["pattern"])
+                tokens = [x.replace(pat, d["content"]) for x in tokens]
+            elif t == "ByteFallback":
+                # 連續的 <0xXX> 併成位元組；能以 UTF-8 解碼就輸出，否則每個位元組輸出一個 U+FFFD（tokenizers decoders/byte_fallback.rs）
+                nt: list[str] = []
+                buf = bytearray()
+                for x in tokens + [None]:
+                    b = None
+                    if x is not None and len(x) == 6 and x.startswith("<0x") and x.endswith(">"):
+                        try:
+                            b = int(x[3:5], 16)
+                        except ValueError:
+                            b = None
+                    if b is not None:
+                        buf.append(b)
+                        continue
+                    if buf:
+                        try:
+                            nt.append(buf.decode("utf-8"))
+                        except UnicodeDecodeError:
+                            nt += ["�"] * len(buf)
+                        buf = bytearray()
+                    if x is not None:
+                        nt.append(x)
+                tokens = nt
+            elif t == "Fuse":
+                tokens = ["".join(tokens)]
+        return "".join(tokens)
 
 
 def main() -> int:

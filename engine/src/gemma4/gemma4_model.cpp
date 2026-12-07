@@ -270,15 +270,32 @@ struct Model::Impl {
         float* b = nullptr;  // [dout][r]
         int r = 0;
         float s = 0;  // scale·alpha/r
+        size_t abytes = 0, bbytes = 0;
     };
     struct Adapter {
         LoraMat m[kProjCount][kLayers];
+    };
+    // 控制向量：[42][2560]，nz[l] 為第 l 層是否非零
+    struct Cvec {
+        std::string name;
+        float* d = nullptr;
+        bool nz[kLayers] = {};
+        bool alive = false;
     };
     struct Seq {
         float* kc[kKvLayers] = {};  // 滑動層 [ring][kv_heads][256]，全域層 [ctx][kv_heads][512]
         float* vc[kKvLayers] = {};
         int len = 0;
         int lora = -1;
+        int cvec = -1;
+        float cscale = 0;
+    };
+    // FEED 的擷取（只用於單段）：resid_h 為 [resid 數][n][2560]，attn_h 的第 i 塊從 attn_off[i] 起，[n][8·hd]
+    struct Capture {
+        std::vector<int> resid, attn;
+        std::vector<size_t> attn_off;
+        std::vector<float> resid_h, attn_h;
+        int n = 0;
     };
     // 一次前向裡同一條序列的連續列：本批第 row0..row0+M-1 列，位置 pos0..pos0+M-1
     struct Piece {
@@ -297,6 +314,7 @@ struct Model::Impl {
     Seq sq[kMaxSeqs];
     std::vector<Adapter> ad;
     std::vector<LoraInfo> ainfo;
+    std::vector<Cvec> cv;
     float* x = nullptr;
     float* xn = nullptr;
     float* q = nullptr;
@@ -319,7 +337,7 @@ struct Model::Impl {
     int* pos_d = nullptr;
     int* amax_d = nullptr;
     cudaStream_t s = nullptr;
-    size_t wbytes = 0, sbytes = 0, lbytes = 0;
+    size_t wbytes = 0, sbytes = 0, lbytes = 0, cbytes = 0;
     std::vector<void*> dev, host;
     static constexpr int kLogitRows = 64;
 
@@ -350,6 +368,67 @@ struct Model::Impl {
         p = static_cast<T*>(v);
         acct += count * sizeof(T);
         return true;
+    }
+
+    // 釋放 dalloc 配置的一塊（執行中卸除 LoRA、控制向量用）；先等 stream 清空
+    void dfree(void* p, size_t bytes, size_t& acct) {
+        if (!p) return;
+        cudaStreamSynchronize(s);
+        const auto it = std::find(dev.begin(), dev.end(), p);
+        if (it != dev.end()) dev.erase(it);
+        cudaFree(p);
+        acct -= bytes;
+    }
+
+    int find_lora(const std::string& name) const {
+        for (size_t i = 0; i < ainfo.size(); ++i)
+            if (ainfo[i].alive && ainfo[i].name == name) return static_cast<int>(i);
+        return -1;
+    }
+
+    int find_cvec(const std::string& name) const {
+        for (size_t i = 0; i < cv.size(); ++i)
+            if (cv[i].alive && cv[i].name == name) return static_cast<int>(i);
+        return -1;
+    }
+
+    // 已核對的 adapter 上傳到 GPU，放進第 slot 組（slot == ad.size() 時新增）
+    bool install_lora(size_t slot, const LoraFile& lf, std::string& err) {
+        if (slot == ad.size()) {
+            ad.emplace_back();
+            ainfo.emplace_back();
+        }
+        ad[slot] = Adapter{};
+        for (int p = 0; p < kProjCount; ++p)
+            for (int l = 0; l < kLayers; ++l) {
+                if (!lf.a[p][l]) continue;
+                LoraMat& lm = ad[slot].m[p][l];
+                lm.r = static_cast<int>(lf.a[p][l]->shape[1]);
+                // scale = 使用者倍率·alpha/rank（alpha 為 0 時只用倍率，同 llama.cpp）
+                lm.s = lf.spec.scale * (lf.alpha != 0.f ? lf.alpha / static_cast<float>(lm.r) : 1.f);
+                lm.abytes = static_cast<size_t>(lf.a[p][l]->shape[0]) * lf.a[p][l]->shape[1] * 4;
+                lm.bbytes = static_cast<size_t>(lf.b[p][l]->shape[0]) * lf.b[p][l]->shape[1] * 4;
+                if (!upload_f32(*lf.f, *lf.a[p][l], lm.a, err) || !upload_f32(*lf.f, *lf.b[p][l], lm.b, err)) return false;
+            }
+        LoraInfo& inf = ainfo[slot];
+        inf.name = lf.spec.name;
+        inf.pairs = lf.pairs;
+        inf.rank = lf.rank;
+        inf.alpha = lf.alpha;
+        inf.scale = lf.spec.scale;
+        inf.alive = true;
+        return true;
+    }
+
+    void free_lora(size_t slot) {
+        for (int p = 0; p < kProjCount; ++p)
+            for (int l = 0; l < kLayers; ++l) {
+                LoraMat& lm = ad[slot].m[p][l];
+                dfree(lm.a, lm.abytes, lbytes);
+                dfree(lm.b, lm.bbytes, lbytes);
+                lm = LoraMat{};
+            }
+        ainfo[slot].alive = false;
     }
 
     template <class T>
@@ -418,6 +497,19 @@ struct Model::Impl {
         return w + st + lora_bytes;
     }
 
+    // 擷取：resid 的第 layer 層、attn 的第 layer 層（c0 是本次前向第一列在整段的列號）
+    void cap_resid(Capture* cp, int layer, const float* src, int c0, int M) {
+        for (size_t i = 0; i < cp->resid.size(); ++i)
+            if (cp->resid[i] == layer)
+                cudaMemcpyAsync(cp->resid_h.data() + (i * cp->n + c0) * kHidden, src, static_cast<size_t>(M) * kHidden * 4, cudaMemcpyDeviceToHost, s);
+    }
+    void cap_attn(Capture* cp, int layer, const float* src, int width, int c0, int M) {
+        for (size_t i = 0; i < cp->attn.size(); ++i)
+            if (cp->attn[i] == layer)
+                cudaMemcpyAsync(cp->attn_h.data() + cp->attn_off[i] + static_cast<size_t>(c0) * width, src, static_cast<size_t>(M) * width * 4,
+                                cudaMemcpyDeviceToHost, s);
+    }
+
     void snapshot(int layer, const float* src, float* hid, int c0, int M, int n) {
         for (int i = 0; i < kDumpCount; ++i)
             if (kDumpLayers[i] == layer)
@@ -436,8 +528,8 @@ struct Model::Impl {
         }
     }
 
-    // 一次前向，M 列。want（dump）只在單段時使用。
-    bool forward(const int* ids, const std::vector<Piece>& pcs, int M, bool want, float* hid, int c0, int n, int* amax, std::string& err) {
+    // 一次前向，M 列。want（dump）與 cp（擷取）只在單段時使用。
+    bool forward(const int* ids, const std::vector<Piece>& pcs, int M, bool want, float* hid, int c0, int n, int* amax, Capture* cp, std::string& err) {
         // 上一次前向可能還在用 ple_tok_h（pinned、非同步 H2D），先等 stream 清空再覆寫
         if (!cuda_ok(cudaStreamSynchronize(s), "sync", err)) return false;
         std::vector<int> pos(static_cast<size_t>(M));
@@ -460,6 +552,7 @@ struct Model::Impl {
 
         k::embed_rows(tok.d, ids_d, x, M, kHidden, emb_scale, s);
         if (want) snapshot(-1, x, hid, c0, M, n);
+        if (cp) cap_resid(cp, -1, x, c0, M);
 
         // PLE：token 身分（查表）與上下文（投影）兩部分，[M][42][256]
         k::gemm_bf16w(x, pleproj.d, ple_tmp, M, kPleRow, kHidden, s);
@@ -496,6 +589,7 @@ struct Model::Impl {
                 const size_t off = static_cast<size_t>(pc.row0) * qd;
                 k::attention(q + off, sq[pc.seq].kc[src], sq[pc.seq].vc[src], att + off, pc.M, pc.pos0, kHeads, kKvHeads, hd, c.swa[l] ? kWindow : 0, ring, s);
             }
+            if (cp) cap_attn(cp, l, att, qd, c0, M);
             k::gemm_bf16w(att, Ly.o.d, o, M, kHidden, qd, s);
             lora(pcs, kO, l, att, qd, o, kHidden);
             k::rmsnorm_add(o, Ly.post_attn, x, M, kHidden, eps, s);
@@ -512,9 +606,17 @@ struct Model::Impl {
             k::gemm_bf16w(pg, Ly.pproj.d, o, M, kHidden, kPle, s);
             k::rmsnorm_add(o, Ly.post_ple, x, M, kHidden, eps, s);
             if (Ly.scalar != 1.f) k::scale(x, static_cast<size_t>(M) * kHidden, Ly.scalar, s);
+            // 控制向量：加在層輸出（含 layer_output_scale）上，之後的層與擷取都看到加過的值
+            for (const Piece& pc : pcs) {
+                const Seq& qs = sq[pc.seq];
+                if (qs.cvec < 0 || qs.cscale == 0.f || !cv[qs.cvec].nz[l]) continue;
+                k::add_vec_rows(x + static_cast<size_t>(pc.row0) * kHidden, cv[qs.cvec].d + static_cast<size_t>(l) * kHidden, pc.M, kHidden, qs.cscale, s);
+            }
             if (want) snapshot(l, x, hid, c0, M, n);
+            if (cp) cap_resid(cp, l, x, c0, M);
         }
         k::rmsnorm(x, out_norm, xn, M, kHidden, eps, s);
+        if (cp) cap_resid(cp, kLayers, xn, c0, M);
         if (want) {
             snapshot(kLayers, xn, hid, c0, M, n);
             for (int r0 = 0; r0 < M; r0 += kLogitRows) {
@@ -608,6 +710,10 @@ bool Model::load(const std::string& path, int max_seq, int chunk, int n_seq, con
     // 所以 ring ≥ window + chunk - 1 就不會覆蓋到還要讀的列
     c.ring = std::min(max_seq, kWindow + chunk);
 
+    if (loras.size() > static_cast<size_t>(kMaxLoras)) {
+        err = "LoRA 至多 " + std::to_string(kMaxLoras) + " 組";
+        return false;
+    }
     std::vector<LoraFile> lfs(loras.size());
     size_t lora_bytes = 0;
     for (size_t i = 0; i < loras.size(); ++i) {
@@ -686,26 +792,8 @@ bool Model::load(const std::string& path, int max_seq, int chunk, int n_seq, con
         !P.cuda_ok(cudaMemcpy(P.inv_full, inv_f.data(), inv_f.size() * 4, cudaMemcpyHostToDevice), "rope", err))
         return false;
 
-    // LoRA：scale = 使用者倍率·alpha/rank（alpha 為 0 時只用倍率，同 llama.cpp）
-    P.ad.resize(lfs.size());
-    for (size_t i = 0; i < lfs.size(); ++i) {
-        const LoraFile& lf = lfs[i];
-        for (int p = 0; p < kProjCount; ++p)
-            for (int l = 0; l < kLayers; ++l) {
-                if (!lf.a[p][l]) continue;
-                Impl::LoraMat& lm = P.ad[i].m[p][l];
-                lm.r = static_cast<int>(lf.a[p][l]->shape[1]);
-                lm.s = lf.spec.scale * (lf.alpha != 0.f ? lf.alpha / static_cast<float>(lm.r) : 1.f);
-                if (!P.upload_f32(*lf.f, *lf.a[p][l], lm.a, err) || !P.upload_f32(*lf.f, *lf.b[p][l], lm.b, err)) return false;
-            }
-        LoraInfo inf;
-        inf.name = lf.spec.name;
-        inf.pairs = lf.pairs;
-        inf.rank = lf.rank;
-        inf.alpha = lf.alpha;
-        inf.scale = lf.spec.scale;
-        P.ainfo.push_back(inf);
-    }
+    for (size_t i = 0; i < lfs.size(); ++i)
+        if (!P.install_lora(i, lfs[i], err)) return false;
 
     for (int sidx = 0; sidx < n_seq; ++sidx)
         for (int l = 0; l < kKvLayers; ++l) {
@@ -727,7 +815,17 @@ bool Model::load(const std::string& path, int max_seq, int chunk, int n_seq, con
     return true;
 }
 
-bool Model::reset(int seq, const std::string& lora, std::string& err) {
+namespace {
+// 名稱只允許英數與 -_.，不可為空或 none（協定以空白、= 分隔欄位）
+bool name_ok(const std::string& n) {
+    if (n.empty() || n == "none" || n.size() > 64) return false;
+    for (char ch : n)
+        if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-' && ch != '_' && ch != '.') return false;
+    return true;
+}
+}  // namespace
+
+bool Model::reset(int seq, const std::string& lora, const std::string& cvec, float cscale, std::string& err) {
     if (!p_) {
         err = "模型未載入";
         return false;
@@ -736,16 +834,200 @@ bool Model::reset(int seq, const std::string& lora, std::string& err) {
     if (!P.seq_ok(seq, err)) return false;
     int a = -1;
     if (!lora.empty() && lora != "none") {
-        for (size_t i = 0; i < P.ainfo.size(); ++i)
-            if (P.ainfo[i].name == lora) a = static_cast<int>(i);
+        a = P.find_lora(lora);
         if (a < 0) {
             err = "沒有名為 " + lora + " 的 LoRA";
             return false;
         }
     }
+    int v = -1;
+    if (!cvec.empty() && cvec != "none") {
+        v = P.find_cvec(cvec);
+        if (v < 0) {
+            err = "沒有名為 " + cvec + " 的控制向量";
+            return false;
+        }
+    }
+    if (!std::isfinite(cscale)) {
+        err = "控制向量倍率不是有限值";
+        return false;
+    }
     P.sq[seq].len = 0;
     P.sq[seq].lora = a;
+    P.sq[seq].cvec = v;
+    P.sq[seq].cscale = v < 0 ? 0.f : cscale;
     return true;
+}
+
+bool Model::set_cvec(int seq, const std::string& cvec, float cscale, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    if (!P.seq_ok(seq, err)) return false;
+    int v = -1;
+    if (!cvec.empty() && cvec != "none") {
+        v = P.find_cvec(cvec);
+        if (v < 0) {
+            err = "沒有名為 " + cvec + " 的控制向量";
+            return false;
+        }
+    }
+    if (!std::isfinite(cscale)) {
+        err = "控制向量倍率不是有限值";
+        return false;
+    }
+    P.sq[seq].cvec = v;
+    P.sq[seq].cscale = v < 0 ? 0.f : cscale;
+    return true;
+}
+
+bool Model::lora_load(const LoraSpec& sp, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    if (!name_ok(sp.name)) {
+        err = "LoRA 名稱只能用英數與 -_.，且不可為 none";
+        return false;
+    }
+    if (P.find_lora(sp.name) >= 0) {
+        err = "已有名為 " + sp.name + " 的 LoRA";
+        return false;
+    }
+    size_t slot = P.ainfo.size();
+    for (size_t i = 0; i < P.ainfo.size(); ++i)
+        if (!P.ainfo[i].alive) {
+            slot = i;
+            break;
+        }
+    if (slot >= static_cast<size_t>(kMaxLoras)) {
+        err = "LoRA 至多 " + std::to_string(kMaxLoras) + " 組";
+        return false;
+    }
+    LoraFile lf;
+    if (!open_lora(P.c, sp, lf, err)) return false;
+    size_t free_b = 0, total_b = 0;
+    if (!P.cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) return false;
+    if (free_b < lf.bytes + (256ull << 20)) {
+        err = fmt("GPU 可用 %.0f MiB，LoRA 需要約 %.0f MiB 加 256 MiB 餘裕", free_b / 1048576.0, lf.bytes / 1048576.0);
+        return false;
+    }
+    if (!P.install_lora(slot, lf, err)) {
+        if (slot < P.ainfo.size()) P.free_lora(slot);
+        return false;
+    }
+    return true;
+}
+
+bool Model::lora_drop(const std::string& name, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    const int a = P.find_lora(name);
+    if (a < 0) {
+        err = "沒有名為 " + name + " 的 LoRA";
+        return false;
+    }
+    for (int i = 0; i < P.c.n_seq; ++i)
+        if (P.sq[i].lora == a) {
+            err = "序列 " + std::to_string(i) + " 綁著 LoRA " + name + "，先 RESET 該序列";
+            return false;
+        }
+    P.free_lora(static_cast<size_t>(a));
+    return true;
+}
+
+bool Model::cvec_load(const std::string& name, const std::string& path, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    if (!name_ok(name)) {
+        err = "控制向量名稱只能用英數與 -_.，且不可為 none";
+        return false;
+    }
+    if (P.find_cvec(name) >= 0) {
+        err = "已有名為 " + name + " 的控制向量";
+        return false;
+    }
+    size_t slot = P.cv.size();
+    for (size_t i = 0; i < P.cv.size(); ++i)
+        if (!P.cv[i].alive) {
+            slot = i;
+            break;
+        }
+    if (slot >= static_cast<size_t>(kMaxCvecs)) {
+        err = "控制向量至多 " + std::to_string(kMaxCvecs) + " 個";
+        return false;
+    }
+    const size_t count = static_cast<size_t>(kLayers) * kHidden;
+    std::vector<float> h(count + 1);
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        err = "無法開啟 " + path;
+        return false;
+    }
+    const size_t got = std::fread(h.data(), 4, count + 1, fp);
+    std::fclose(fp);
+    if (got != count) {
+        err = "控制向量檔要剛好 " + std::to_string(count * 4) + " bytes（[42][2560] f32）";
+        return false;
+    }
+    Impl::Cvec c;
+    c.name = name;
+    for (int l = 0; l < kLayers; ++l)
+        for (int d = 0; d < kHidden; ++d) {
+            const float x = h[static_cast<size_t>(l) * kHidden + d];
+            if (!std::isfinite(x)) {
+                err = "控制向量含非有限值（第 " + std::to_string(l) + " 層）";
+                return false;
+            }
+            if (x != 0.f) c.nz[l] = true;
+        }
+    if (!P.dalloc(c.d, count, P.cbytes, err)) return false;
+    if (!P.cuda_ok(cudaMemcpy(c.d, h.data(), count * 4, cudaMemcpyHostToDevice), "cvec", err)) {
+        P.dfree(c.d, count * 4, P.cbytes);
+        return false;
+    }
+    c.alive = true;
+    if (slot == P.cv.size()) P.cv.push_back(c);
+    else P.cv[slot] = c;
+    return true;
+}
+
+bool Model::cvec_drop(const std::string& name, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    const int v = P.find_cvec(name);
+    if (v < 0) {
+        err = "沒有名為 " + name + " 的控制向量";
+        return false;
+    }
+    for (int i = 0; i < P.c.n_seq; ++i)
+        if (P.sq[i].cvec == v) {
+            err = "序列 " + std::to_string(i) + " 綁著控制向量 " + name + "，先 RESET 該序列或改綁";
+            return false;
+        }
+    P.dfree(P.cv[v].d, static_cast<size_t>(kLayers) * kHidden * 4, P.cbytes);
+    P.cv[v] = Impl::Cvec{};
+    return true;
+}
+
+std::vector<std::string> Model::cvecs() const {
+    std::vector<std::string> r;
+    if (p_)
+        for (const auto& c : p_->cv)
+            if (c.alive) r.push_back(c.name);
+    return r;
 }
 
 bool Model::truncate(int seq, int n, std::string& err) {
@@ -791,7 +1073,7 @@ bool write_bin(const std::string& path, const void* data, size_t bytes, std::str
 }
 }  // namespace
 
-bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
+bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::string& dump, const Probe* probe, Step& out, std::string& err) {
     if (!p_) {
         err = "模型未載入";
         return false;
@@ -808,18 +1090,55 @@ bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::stri
         hid.assign(static_cast<size_t>(kDumpCount) * n * kHidden, 0.f);
         amax.assign(static_cast<size_t>(n), 0);
     }
+    std::unique_ptr<Impl::Capture> cp;
+    if (probe) {
+        if (want || probe->path.empty() || (probe->resid.empty() && probe->attn.empty())) {
+            err = "probe 要有路徑與至少一層，且不可與 dump 同時使用";
+            return false;
+        }
+        cp = std::make_unique<Impl::Capture>();
+        cp->n = n;
+        bool seen_r[kLayers + 2] = {}, seen_a[kLayers] = {};
+        for (int L : probe->resid) {
+            if (L < -1 || L > kLayers || seen_r[L + 1]) {
+                err = "probe resid 的層號要在 -1..42 且不重複";
+                return false;
+            }
+            seen_r[L + 1] = true;
+        }
+        size_t off = 0;
+        for (int L : probe->attn) {
+            if (L < 0 || L >= kLayers || seen_a[L]) {
+                err = "probe attn 的層號要在 0..41 且不重複";
+                return false;
+            }
+            seen_a[L] = true;
+            cp->attn_off.push_back(off);
+            off += static_cast<size_t>(n) * kHeads * P.L[L].hd;
+        }
+        const size_t bytes = (probe->resid.size() * static_cast<size_t>(n) * kHidden + off) * 4;
+        if (bytes > (4ull << 30)) {
+            err = fmt("probe 要擷取 %.0f MiB，超過上限 %.0f MiB；減少層數或 token 數", bytes / 1048576.0, 4096.0);
+            return false;
+        }
+        cp->resid = probe->resid;
+        cp->attn = probe->attn;
+        cp->resid_h.assign(probe->resid.size() * static_cast<size_t>(n) * kHidden, 0.f);
+        cp->attn_h.assign(off, 0.f);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     int lastM = 0;
     for (int c0 = 0; c0 < n; c0 += c.chunk) {
         const int M = std::min(c.chunk, n - c0);
         const std::vector<Impl::Piece> pcs{{seq, 0, M, sq.len + c0}};
-        if (!P.forward(ids.data() + c0, pcs, M, want, hid.data(), c0, n, amax.data(), err)) return false;
+        if (!P.forward(ids.data() + c0, pcs, M, want, hid.data(), c0, n, amax.data(), cp.get(), err)) return false;
         lastM = M;
     }
     k::gemm_bf16w(P.xn + static_cast<size_t>(lastM - 1) * kHidden, P.tok.d, P.logits, 1, kVocab, kHidden, P.s);
     k::softcap(P.logits, kVocab, c.softcap, P.s);
     cudaMemcpyAsync(P.logits_h, P.logits, static_cast<size_t>(kVocab) * 4, cudaMemcpyDeviceToHost, P.s);
     if (!P.cuda_ok(cudaStreamSynchronize(P.s), "forward", err)) return false;
+    const int pos0 = sq.len;
     sq.len += n;
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     out.seq = seq;
@@ -828,6 +1147,26 @@ bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::stri
     if (want && (!write_bin(dump + ".hidden.f32", hid.data(), hid.size() * 4, err) || !write_bin(dump + ".argmax.i32", amax.data(), amax.size() * 4, err) ||
                  !write_bin(dump + ".logits.f32", P.logits_h, static_cast<size_t>(kVocab) * 4, err)))
         return false;
+    if (cp) {
+        // 版面：resid [層數][n][2560]；attn 依序串接，第 i 塊 [n][width]；logits 為最後一列（softcap 之後）
+        std::string js = "{\"n\": " + std::to_string(n) + ", \"pos0\": " + std::to_string(pos0) + ", \"hidden\": " + std::to_string(kHidden) + ", \"resid\": [";
+        for (size_t i = 0; i < cp->resid.size(); ++i) js += (i ? ", " : "") + std::to_string(cp->resid[i]);
+        js += "], \"attn\": [";
+        for (size_t i = 0; i < cp->attn.size(); ++i) {
+            const int L = cp->attn[i];
+            js += std::string(i ? ", " : "") + "{\"layer\": " + std::to_string(L) + ", \"width\": " + std::to_string(kHeads * P.L[L].hd) +
+                  ", \"heads\": " + std::to_string(kHeads) + ", \"head_dim\": " + std::to_string(P.L[L].hd) + ", \"offset\": " + std::to_string(cp->attn_off[i]) + "}";
+        }
+        const Impl::Seq& q = P.sq[seq];
+        char cs[32];
+        std::snprintf(cs, sizeof cs, "%.9g", static_cast<double>(q.cscale));
+        js += "], \"lora\": \"" + (q.lora < 0 ? std::string("none") : P.ainfo[q.lora].name) + "\", \"cvec\": \"" +
+              (q.cvec < 0 ? std::string("none") : P.cv[q.cvec].name) + "\", \"cscale\": " + cs + "}\n";
+        if (!write_bin(probe->path + ".resid.f32", cp->resid_h.data(), cp->resid_h.size() * 4, err) ||
+            !write_bin(probe->path + ".attn.f32", cp->attn_h.data(), cp->attn_h.size() * 4, err) ||
+            !write_bin(probe->path + ".logits.f32", P.logits_h, static_cast<size_t>(kVocab) * 4, err) || !write_bin(probe->path + ".json", js.data(), js.size(), err))
+            return false;
+    }
     return true;
 }
 
@@ -873,7 +1212,7 @@ bool Model::batch(const std::vector<std::pair<int, std::vector<int>>>& segs, int
             left -= static_cast<size_t>(take);
             if (done[i] == ids.size()) fin.emplace_back(static_cast<int>(i), M - 1);
         }
-        if (!P.forward(rows.data(), pcs, M, false, nullptr, 0, 0, nullptr, err)) return false;
+        if (!P.forward(rows.data(), pcs, M, false, nullptr, 0, 0, nullptr, nullptr, err)) return false;
         if (fin.empty()) continue;
         // 本次結束的段：把最後一列收成連續的 F 列，一次算 logits
         const int F = static_cast<int>(fin.size());

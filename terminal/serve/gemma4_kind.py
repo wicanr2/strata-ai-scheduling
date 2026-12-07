@@ -6,7 +6,7 @@ render_chat 照 HF google/gemma-4-E4B-it（revision ee0ef60）chat_template.jinj
   - 連續的 assistant 併成同一個 model 回合
   - add_generation_prompt 時結尾補 <|turn>model\\n
 不支援的部分（tools、tool_calls、tool 角色、圖片／音訊／影片片段、reasoning 欄位、enable_thinking）一律拒絕，不猜。
-與 HF apply_chat_template 的逐字對拍見實驗 repo 的 ada/tools/gemma4_template_parity.py。
+與 HF apply_chat_template 的逐字對拍見實驗 repo 的 ada/tools/gemma4_tokenizer_parity.py。
 """
 from __future__ import annotations
 

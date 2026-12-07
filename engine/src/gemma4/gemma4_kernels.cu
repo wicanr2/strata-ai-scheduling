@@ -182,6 +182,12 @@ __global__ void scale_kernel(float* __restrict__ x, size_t n, float a) {
     for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) x[i] *= a;
 }
 
+// x[m, d] += a·v[d]，x 為 [rows][n]
+__global__ void add_vec_rows_kernel(float* __restrict__ x, const float* __restrict__ v, size_t total, int n, float a) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x)
+        x[i] = fmaf(a, v[i % n], x[i]);
+}
+
 __global__ void softcap_kernel(float* __restrict__ x, size_t n, float cap) {
     for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x)
         x[i] = tanhf(x[i] / cap) * cap;
@@ -365,6 +371,11 @@ void scale(float* x, size_t n, float a, cudaStream_t s) {
 
 void softcap(float* x, size_t n, float cap, cudaStream_t s) {
     if (n) softcap_kernel<<<grid_for(n), 256, 0, s>>>(x, n, cap);
+}
+
+void add_vec_rows(float* x, const float* v, int M, int n, float a, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(M) * n;
+    if (total) add_vec_rows_kernel<<<grid_for(total), 256, 0, s>>>(x, v, total, n, a);
 }
 
 void attention(const float* q, const float* kc, const float* vc, float* out, int M, int pos0, int heads, int kv_heads, int hd, int window,

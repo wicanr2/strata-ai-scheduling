@@ -36,6 +36,9 @@ void scale(float* x, size_t n, float a, cudaStream_t s);
 // x = cap·tanh(x/cap)
 void softcap(float* x, size_t n, float cap, cudaStream_t s);
 
+// x[m,:] += a·v，x 為 [M][n]、v 為 [n]（控制向量）
+void add_vec_rows(float* x, const float* v, int M, int n, float a, cudaStream_t s);
+
 // 因果注意力（scale 1.0，GQA）。q、out 為 [M][heads][hd]；kc、vc 為 [pos][kv_heads][hd]，已含 0..pos0+M-1。
 // 第 m 列的位置 pos0+m，看得到 [lo, pos0+m]，window>0 時 lo = max(0, pos0+m-window+1)。hd 支援 256、512。
 // ring>0 時快取是環狀緩衝，位置 p 存在第 p % ring 列（需 ring ≥ window + M）。

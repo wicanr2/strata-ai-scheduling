@@ -10,17 +10,28 @@
 //   啟動  INFO engine=strata-gemma4-0 arch=gemma4 … ctx=N chunk=N seqs=N ring=N gpu=<名稱> weights_gpu_mib=N state_gpu_mib=N
 //              lora_gpu_mib=N loras=<名稱>:<rank>:<alpha>:<倍率>,… ple_table=host-mmap gemm=bf16w-fp32
 //         READY <ctx>
-//   請求  RESET [seq=S] [lora=<名稱>|none]         清空序列並綁定 LoRA → OK 0
+//   請求  RESET [seq=S] [lora=<名稱>|none] [cvec=<名稱>|none] [cscale=F]
+//                                                 清空序列並綁定 LoRA 與控制向量 → OK 0
+//         CVEC [seq=S] name=<名稱>|none [scale=F]   只換序列的控制向量（之後餵入的 token 才受影響）→ OK 0
 //         TRUNC [seq=S] <n>                       截斷到前 n 個 token（重用前綴）→ OK <n>
-//         FEED [seq=S] [top=K] [dump=<路徑前綴>] <id,id,…>
+//         FEED [seq=S] [top=K] [dump=<路徑前綴>] [probe=<路徑前綴> resid=<層,…> attn=<層,…>] <id,id,…>
 //                                                 接在序列後面做前向 → R seq=S len=<長度> top=<id>:<logit>,… lse=<logsumexp> ms=<前向毫秒>
 //         BATCH [top=K] <S>:<id,id,…> <S>:<id,…> …  多條序列一起前向，每段回一行 R（依請求順序），ms 為整批時間
+//   觀察與介入（G6）
+//         probe：寫 <前綴>.resid.f32、.attn.f32、.logits.f32 與版面 .json（見 gemma4_model.hpp 的 Probe）；resid 層號 -1..42，attn 層號 0..41
+//         LORA_LOAD name=<名稱> path=<GGUF> [scale=F]  執行中載入 LoRA → OK 0
+//         LORA_DROP name=<名稱>                    卸除 LoRA（不可有序列綁著）→ OK 0
+//         CVEC_LOAD name=<名稱> path=<檔>          載入控制向量，[42][2560] little-endian f32 → OK 0
+//         CVEC_DROP name=<名稱>                    卸除控制向量（不可有序列綁著）→ OK 0
+//         LIST                                    → OK loras=<名稱>:<rank>:<alpha>:<倍率>,…|none cvecs=<名稱>,…|none lora_gpu_mib=N
+//         路徑不可含空白。
 //         失敗時 ERR <原因>
 //   其他  QUIT
 #include "gemma4_model.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -94,24 +105,31 @@ bool parse_lora(const std::string& s, LoraSpec& sp) {
     return !sp.path.empty();
 }
 
+std::string lora_list(const Model& m) {
+    std::string s;
+    char buf[256];
+    for (const auto& l : m.loras()) {
+        if (!l.alive) continue;
+        std::snprintf(buf, sizeof buf, "%s%s:%d:%g:%g", s.empty() ? "" : ",", l.name.c_str(), l.rank, l.alpha, l.scale);
+        s += buf;
+    }
+    return s.empty() ? "none" : s;
+}
+
 std::string describe(const Model& m) {
     namespace g = strata::gemma4;
     const auto& c = m.cfg();
     std::string gpu = c.gpu;
     std::replace(gpu.begin(), gpu.end(), ' ', '_');
-    std::string loras;
+    const std::string loras = lora_list(m);
     char buf[1024];
-    for (const auto& l : m.loras()) {
-        std::snprintf(buf, sizeof buf, "%s%s:%d:%g:%g", loras.empty() ? "" : ",", l.name.c_str(), l.rank, l.alpha, l.scale);
-        loras += buf;
-    }
     std::snprintf(buf, sizeof buf,
                   "arch=gemma4 layers=%d hidden=%d heads=%d kv_heads=%d head_dim_swa=%d head_dim_full=%d window=%d kv_layers=%d vocab=%d ple=%d ff=%d "
                   "softcap=%g eps=%g rope_base_full=%g rope_base_swa=%g ctx=%d chunk=%d seqs=%d ring=%d gpu=%s weights_gpu_mib=%.0f state_gpu_mib=%.0f "
                   "lora_gpu_mib=%.1f loras=%s ple_table=host-mmap gemm=bf16w-fp32",
                   g::kLayers, g::kHidden, g::kHeads, g::kKvHeads, g::kHeadSwa, g::kHeadFull, g::kWindow, g::kKvLayers, g::kVocab, g::kPle, g::kFF,
                   c.softcap, c.eps, c.rope_base_full, c.rope_base_swa, c.max_seq, c.chunk, c.n_seq, c.ring, gpu.c_str(), m.gpu_weight_bytes() / 1048576.0,
-                  m.gpu_state_bytes() / 1048576.0, m.gpu_lora_bytes() / 1048576.0, loras.empty() ? "none" : loras.c_str());
+                  m.gpu_state_bytes() / 1048576.0, m.gpu_lora_bytes() / 1048576.0, loras.c_str());
     return buf;
 }
 
@@ -126,16 +144,46 @@ std::string r_line(const Step& st) {
     return s + buf;
 }
 
+bool parse_float(const std::string& s, float& v) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const double d = std::strtod(s.c_str(), &end);
+    if (errno || !end || *end || !std::isfinite(d)) return false;
+    v = static_cast<float>(d);
+    return true;
+}
+
+// 層號清單，允許 -1
+bool parse_layers(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    size_t i = 0;
+    while (i <= s.size()) {
+        const size_t j = s.find(',', i);
+        long long v = 0;
+        if (!parse_int(s.substr(i, j == std::string::npos ? std::string::npos : j - i), v) || v < -1 || v > 1000) return false;
+        out.push_back(static_cast<int>(v));
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return !out.empty();
+}
+
 void handle(Model& m, const std::string& line) {
     const auto f = split(line);
     if (f.empty()) return;
     const std::string& cmd = f[0];
-    if (cmd != "RESET" && cmd != "TRUNC" && cmd != "FEED" && cmd != "BATCH") {
+    static const char* const kCmds[] = {"RESET", "TRUNC", "FEED", "BATCH", "CVEC", "LORA_LOAD", "LORA_DROP", "CVEC_LOAD", "CVEC_DROP", "LIST"};
+    if (std::find_if(std::begin(kCmds), std::end(kCmds), [&](const char* c) { return cmd == c; }) == std::end(kCmds)) {
         proto("ERR unknown command " + cmd);
         return;
     }
-    std::string err, dump, lora;
+    const bool per_seq = cmd == "RESET" || cmd == "TRUNC" || cmd == "FEED" || cmd == "CVEC";
+    std::string err, dump, lora, cvec, name, path;
+    strata::gemma4::Probe probe;
+    bool has_probe = false, has_name = false, has_path = false;
     long long seq = 0, top = 1;
+    float cscale = 1.f, scale = 1.f;
     std::vector<std::string> pos;
     for (size_t k = 1; k < f.size(); ++k) {
         const size_t eq = f[k].find('=');
@@ -145,10 +193,18 @@ void handle(Model& m, const std::string& line) {
         }
         const std::string key = f[k].substr(0, eq), val = f[k].substr(eq + 1);
         bool ok = true;
-        if (key == "seq" && cmd != "BATCH") ok = parse_int(val, seq) && seq >= 0 && seq < 1 << 16;
+        if (key == "seq" && per_seq) ok = parse_int(val, seq) && seq >= 0 && seq < 1 << 16;
         else if (key == "top" && (cmd == "FEED" || cmd == "BATCH")) ok = parse_int(val, top) && top >= 1 && top <= 1 << 16;
         else if (key == "dump" && cmd == "FEED") dump = val;
+        else if (key == "probe" && cmd == "FEED") probe.path = val, has_probe = true;
+        else if (key == "resid" && cmd == "FEED") ok = parse_layers(val, probe.resid);
+        else if (key == "attn" && cmd == "FEED") ok = parse_layers(val, probe.attn);
         else if (key == "lora" && cmd == "RESET") lora = val;
+        else if (key == "cvec" && cmd == "RESET") cvec = val;
+        else if (key == "cscale" && cmd == "RESET") ok = parse_float(val, cscale);
+        else if (key == "name" && (cmd == "CVEC" || cmd == "LORA_LOAD" || cmd == "LORA_DROP" || cmd == "CVEC_LOAD" || cmd == "CVEC_DROP")) name = val, has_name = true;
+        else if (key == "path" && (cmd == "LORA_LOAD" || cmd == "CVEC_LOAD")) path = val, has_path = true;
+        else if (key == "scale" && (cmd == "CVEC" || cmd == "LORA_LOAD")) ok = parse_float(val, scale);
         else {
             proto("ERR " + cmd + ": unsupported key " + key);
             return;
@@ -160,11 +216,57 @@ void handle(Model& m, const std::string& line) {
     }
     const int s = static_cast<int>(seq);
     if (cmd == "RESET") {
-        if (!pos.empty() || !m.reset(s, lora, err)) {
+        if (!pos.empty() || !m.reset(s, lora, cvec, cscale, err)) {
             proto("ERR RESET: " + (err.empty() ? std::string("unexpected argument") : err));
             return;
         }
         proto("OK 0");
+        return;
+    }
+    if (cmd == "CVEC") {
+        if (!pos.empty() || !has_name || !m.set_cvec(s, name, scale, err)) {
+            proto("ERR CVEC: " + (err.empty() ? std::string("需要 name，且不接受其他參數") : err));
+            return;
+        }
+        proto("OK 0");
+        return;
+    }
+    if (cmd == "LORA_LOAD" || cmd == "CVEC_LOAD") {
+        bool ok = pos.empty() && has_name && has_path;
+        if (ok && cmd == "LORA_LOAD") {
+            strata::gemma4::LoraSpec sp;
+            sp.name = name;
+            sp.path = path;
+            sp.scale = scale;
+            ok = m.lora_load(sp, err);
+        } else if (ok) {
+            ok = m.cvec_load(name, path, err);
+        }
+        if (!ok) {
+            proto("ERR " + cmd + ": " + (err.empty() ? std::string("需要 name 與 path") : err));
+            return;
+        }
+        proto("OK 0");
+        return;
+    }
+    if (cmd == "LORA_DROP" || cmd == "CVEC_DROP") {
+        if (!pos.empty() || !has_name || !(cmd == "LORA_DROP" ? m.lora_drop(name, err) : m.cvec_drop(name, err))) {
+            proto("ERR " + cmd + ": " + (err.empty() ? std::string("需要 name") : err));
+            return;
+        }
+        proto("OK 0");
+        return;
+    }
+    if (cmd == "LIST") {
+        if (!pos.empty()) {
+            proto("ERR LIST: unexpected argument");
+            return;
+        }
+        std::string cv;
+        for (const auto& n : m.cvecs()) cv += (cv.empty() ? "" : ",") + n;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, " lora_gpu_mib=%.1f", m.gpu_lora_bytes() / 1048576.0);
+        proto("OK loras=" + lora_list(m) + " cvecs=" + (cv.empty() ? std::string("none") : cv) + buf);
         return;
     }
     if (cmd == "TRUNC") {
@@ -182,8 +284,12 @@ void handle(Model& m, const std::string& line) {
             proto("ERR FEED: bad token list");
             return;
         }
+        if (!has_probe && (!probe.resid.empty() || !probe.attn.empty())) {
+            proto("ERR FEED: resid、attn 要搭配 probe");
+            return;
+        }
         Step st;
-        if (!m.feed(s, ids, static_cast<int>(top), dump, st, err)) {
+        if (!m.feed(s, ids, static_cast<int>(top), dump, has_probe ? &probe : nullptr, st, err)) {
             proto("ERR " + err);
             return;
         }
@@ -257,14 +363,14 @@ int bench(const std::string& path, int ctx, int chunk, int seqs, const std::vect
     for (int it = 0; it <= iters; ++it) {
         std::vector<int> next(static_cast<size_t>(seqs));
         for (int sidx = 0; sidx < seqs; ++sidx) {
-            if (!m.reset(sidx, sidx < static_cast<int>(loras.size()) ? loras[sidx].name : "", err)) {
+            if (!m.reset(sidx, sidx < static_cast<int>(loras.size()) ? loras[sidx].name : "", "", 0.f, err)) {
                 std::fprintf(stderr, "%s\n", err.c_str());
                 return 1;
             }
             std::vector<int> ids(static_cast<size_t>(len));
             for (int i = 0; i < len; ++i) ids[i] = 300 + (i * 7919 + sidx * 104729) % (V - 600);
             Step st;
-            if (!m.feed(sidx, ids, 1, "", st, err)) {
+            if (!m.feed(sidx, ids, 1, "", nullptr, st, err)) {
                 std::fprintf(stderr, "%s\n", err.c_str());
                 return 1;
             }

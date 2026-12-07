@@ -26,6 +26,7 @@ struct Config {
     int cq_count[6] = {0, 0, 0, 0, 0, 0};  // 依位元數統計 CQ 張量
     int tensors = 0;
     bool has_confidence = false;
+    int conf_probes = 0, conf_queries = 0;  // 信心頭每層的探針數 k 與查詢數 q
 };
 
 struct Step {
@@ -56,10 +57,19 @@ public:
     // <dump>.engram.f32 (sites, 2, Tn, d：k 與卷積後的 v)，全部 float32 little-endian。
     bool feed(const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err);
 
+    // 信心頭（architecture.py ConfidenceHead、probe_pool）對目前整段序列打分：cells 是嵌入 ×√d 與各層的 lane 平均，
+    // 先對位置做 softmax 池化（每層每個探針），再對（層，探針）做 softmax 池化（每個查詢），投影成一個 logit。
+    // 分數是 sigmoid(logit)。cells 在 feed 時逐位置保存，每個 token 占 (L+1)·d 個 float。
+    bool confidence(float& logit, double& ms, std::string& err);
+
 private:
     struct Layer;
     struct Site;
     struct Session;
+    struct Probe {
+        std::vector<float> probes, gain, query, row_bias, proj, bias;  // 解量化成 float32 的私有複本
+        int k = 0, q = 0, out = 0;
+    };
 
     void block(int l, int T0, int Tn, std::vector<float>& x, const std::vector<std::vector<float>>& ek,
                const std::vector<std::vector<float>>& ev);
@@ -78,6 +88,7 @@ private:
     std::vector<int> site_of_layer_;  // 每層對應的 Engram 站，沒有為 -1
     std::vector<float> a_pre_, a_post_, a_res_, b_pre_, b_post_, b_res_, final_norm_;
     std::vector<int> p1_, p2_;
+    Probe conf_;
     std::vector<int> tokens_;
     std::unique_ptr<Session> s_;
     std::unique_ptr<cpu::ThreadPool> pool_;

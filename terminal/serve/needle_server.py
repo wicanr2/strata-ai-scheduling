@@ -7,12 +7,13 @@
     GET  /health         {"status": "ok", "engine": INFO 行的欄位}
     GET  /v1/models      OpenAI 式模型清單
     POST /v1/tool_call   {"tools": [...] 或 JSON 字串, "query": "...", "system": 可省, "max_new_tokens": 可省（256）,
-                          "return_ids": 可省, "no_cache": 可省（true 時不重用前綴）}
-                         回 {"model", "text", "calls", "stop", "usage", "timing"}；calls 解析失敗為 null
+                          "return_ids": 可省, "no_cache": 可省（true 時不重用前綴）, "confidence": 可省（預設 true）}
+                         回 {"model", "text", "calls", "stop", "confidence", "confidence_logit", "usage", "timing"}；
+                         calls 解析失敗為 null；引擎沒有信心頭或請求關閉時 confidence 為 null
 
 用法：
     python -m serve.needle_server --engine <strata-needle> --model <needle3.cact> [--threads 4] [--host 127.0.0.1] [--port 8097]
-只用標準函式庫。尚未實作：文法限制解碼、信心頭。
+只用標準函式庫。尚未實作：文法限制解碼、grounding gate（3.2.0 閉源引擎的行為）。
 """
 from __future__ import annotations
 
@@ -49,6 +50,7 @@ class NeedleService:
         if self.engine.info.get("arch") != needle_kind.ARCH:
             raise RuntimeError(f"engine arch {self.engine.info.get('arch')!r}, expected {needle_kind.ARCH}")
         self.cur: list[int] = []  # 引擎目前持有的序列
+        self.has_conf = self.engine.info.get("confidence") == "1"
 
     def _feed(self, ids):
         n, top, ms = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids)))
@@ -87,12 +89,23 @@ class NeedleService:
                 break
             nxt, ms = self._feed([nxt])
             decode_ms += ms
+        conf = conf_logit = None
+        conf_ms = 0.0
+        if self.has_conf and body.get("confidence", True):
+            if stop == "im_end":  # 與 JAX 參考相同：打分的序列含 <|im_end|>
+                _, ms = self._feed([nxt])
+                decode_ms += ms
+            n, conf_logit, conf, conf_ms = needle_kind.parse_conf(self.engine.request("CONF"))
+            if n != len(self.cur):
+                raise RuntimeError(f"engine length {n} != server length {len(self.cur)}")
         t2 = time.perf_counter()
         text = self.tok.decode([t for t in gen if t not in self.stops])
         out = {"model": self.name, "text": text, "calls": needle_kind.parse_calls(text), "stop": stop,
+               "confidence": None if conf is None else round(conf, 6), "confidence_logit": None if conf_logit is None else round(conf_logit, 6),
                "usage": {"input_tokens": len(prompt_ids), "output_tokens": len(gen), "reused_prefix_tokens": keep},
                "timing": {"tokenize_ms": round(tok_ms, 3), "engine_prefill_ms": round(prefill_ms, 3),
-                          "engine_decode_ms": round(decode_ms, 3), "engine_roundtrip_ms": round((t2 - t1) * 1000, 3),
+                          "engine_decode_ms": round(decode_ms, 3), "engine_confidence_ms": round(conf_ms, 3),
+                          "engine_roundtrip_ms": round((t2 - t1) * 1000, 3),
                           "total_ms": round((time.perf_counter() - t_all) * 1000, 3)}}
         if body.get("return_ids"):
             out["prompt_ids"], out["gen_ids"] = prompt_ids, gen

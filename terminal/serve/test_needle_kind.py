@@ -48,6 +48,11 @@ class NeedleKindTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             nk.parse_reply("ERR token id out of range: 9999")
 
+    def test_parse_conf(self):
+        self.assertEqual(nk.parse_conf("C len=480 logit=-0.4328 conf=0.3934 ms=12.5"), (480, -0.4328, 0.3934, 12.5))
+        with self.assertRaises(RuntimeError):
+            nk.parse_conf("ERR CONF: this .cact has no confidence head")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,12 +12,14 @@
 //   請求  RESET                                   清空序列 → OK 0
 //         TRUNC <n>                               截斷到前 n 個 token（重用工具清單前綴）→ OK <n>
 //         FEED [top=K] [dump=<路徑前綴>] <id,id,…>  接在序列後面做前向 → R len=<長度> top=<id>:<logit>,… ms=<前向毫秒>
+//         CONF                                    信心頭對目前整段序列打分 → C len=<長度> logit=<x> conf=<sigmoid(x)> ms=<毫秒>
 //         失敗時 ERR <原因>
 //   其他  QUIT
 #include "needle_model.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -117,6 +119,19 @@ void handle(strata::needle::Model& m, const std::string& line) {
             return;
         }
         proto("OK " + std::to_string(m.length()));
+        return;
+    }
+    if (f[0] == "CONF" && f.size() == 1) {
+        float logit = 0;
+        double ms = 0;
+        if (!m.confidence(logit, ms, err)) {
+            proto("ERR CONF: " + err);
+            return;
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "C len=%d logit=%.7g conf=%.7g ms=%.3f", m.length(), static_cast<double>(logit),
+                      1.0 / (1.0 + std::exp(-static_cast<double>(logit))), ms);
+        proto(buf);
         return;
     }
     if (f[0] != "FEED") {

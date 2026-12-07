@@ -5,6 +5,8 @@ prompt 照 cactus 7faf26b 的 needle/model/finetune.py render_example（L201-L21
 前面加 BOS（needle/model/run.py generate）。輸出遇到 EOS 或 <|im_end|> 停止。
 
 引擎每步回 top-K 的 id 與 logit，貪婪解碼取第一名。
+信心：引擎的 CONF 以信心頭對 prompt 加生成內容打分（sigmoid）。打分的序列含 <|im_end|>、不含 EOS，
+與 JAX 參考（ada/tools/needle_ref.py）相同。
 """
 from __future__ import annotations
 
@@ -84,6 +86,14 @@ def parse_reply(line: str):
     kv = dict(p.split("=", 1) for p in line.split()[1:])
     top = [(int(t.split(":")[0]), float(t.split(":")[1])) for t in kv["top"].split(",")]
     return int(kv["len"]), top, float(kv["ms"])
+
+
+def parse_conf(line: str):
+    """C len=<n> logit=<x> conf=<p> ms=<毫秒> → (n, logit, conf, ms)。ERR 行丟 RuntimeError。"""
+    if not line.startswith("C "):
+        raise RuntimeError(f"engine: {line}")
+    kv = dict(p.split("=", 1) for p in line.split()[1:])
+    return int(kv["len"]), float(kv["logit"]), float(kv["conf"]), float(kv["ms"])
 
 
 def is_needle_exe(exe) -> bool:

@@ -141,6 +141,7 @@ struct Model::Session {
     std::vector<std::vector<float>> qpre, kpre, vpre;  // 每層：投影後、卷積前，逐位置
     std::vector<std::vector<float>> kc, vc;            // 每層：注意力用的 k（卷積、norm、RoPE 後）與 v（卷積後）
     std::vector<std::vector<float>> evpre;             // 每個 Engram 站：value_proj 的輸出（卷積前）
+    std::vector<float> cells;                          // 探針頭的輸入，逐位置 (L+1, d)：嵌入 ×√d、各層之後的 lane 平均
 };
 
 Model::Model() = default;
@@ -411,14 +412,57 @@ bool Model::load(const std::string& path, int threads, std::string& err) {
     }
     NEED(r = take(kFP16, {d}, "final_norm"));
     f16(r, final_norm_);
-    // 探針頭（export.py PROBE HEADS）：先跳過，只記錄有沒有信心頭
+    // 探針頭（export.py PROBE HEADS）：heads.manifest 之後每個頭六個張量，router 另多 calibration。
+    // 只載入信心頭（代碼 2），解量化成 float32；其他頭跳過。
+    auto dequant = [&](const Rec* r, const std::string& what, std::vector<float>& out) -> bool {
+        cpu::WRef w;
+        if (!cq(r, w, what)) return false;
+        const int64_t rows = r->shape[0], cols = r->shape[1];
+        out.resize(static_cast<size_t>(rows * cols));
+        for (int64_t i = 0; i < rows; ++i) cpu::cq_dequant_row(w, i, static_cast<int>(cols), out.data() + i * cols);
+        return true;
+    };
+    auto load_probe = [&](Probe& h, const std::string& p) -> bool {
+        const int L1 = L + 1;
+        if (ti + 6 > recs.size() || recs[ti].dtype != kCQ || recs[ti].ndim != 2 || recs[ti].shape[0] % L1 != 0) {
+            err = p + "probes: expected CQ ((L+1)*k, d)";
+            return false;
+        }
+        h.k = static_cast<int>(recs[ti].shape[0]) / L1;
+        const Rec* r;
+        NEED(r = take(kCQ, {static_cast<int64_t>(L1) * h.k, d}, p + "probes"));
+        NEED(dequant(r, p + "probes", h.probes));
+        NEED(r = take(kFP16, {L1, h.k}, p + "gain"));
+        f16(r, h.gain);
+        h.q = static_cast<int>(recs[ti].shape[0]);
+        NEED(r = take(kCQ, {h.q, d}, p + "query"));
+        NEED(dequant(r, p + "query", h.query));
+        NEED(r = take(kFP16, {h.q, L1, h.k}, p + "row_bias"));
+        f16(r, h.row_bias);
+        h.out = static_cast<int>(recs[ti].shape[0]);
+        NEED(r = take(kCQ, {h.out, static_cast<int64_t>(h.q) * d}, p + "proj"));
+        NEED(dequant(r, p + "proj", h.proj));
+        NEED(r = take(kFP16, {h.out}, p + "bias"));
+        f16(r, h.bias);
+        if (h.out < 1) {
+            err = p + "proj has no rows";
+            return false;
+        }
+        return true;
+    };
     if (ti + 1 < recs.size() && recs[ti].dtype == kFP16) {
         std::vector<float> codes;
         f16(&recs[ti++], codes);
         for (float code : codes) {
             const int k = static_cast<int>(code);
-            if (k == 2) c.has_confidence = true;
-            ti += k == 3 ? 7 : 6;
+            if (k == 2) {
+                NEED(load_probe(conf_, "confidence_head."));
+                c.has_confidence = true;
+                c.conf_probes = conf_.k;
+                c.conf_queries = conf_.q;
+            } else {
+                ti += k == 3 ? 7 : 6;
+            }
         }
     }
     if (ti + 1 != recs.size() || recs[ti].dtype != kRAW) {
@@ -461,6 +505,7 @@ bool Model::truncate(int n, std::string& err) {
         s_->vc[l].resize(N * c.kv_heads * c.vd);
     }
     for (auto& e : s_->evpre) e.resize(N * c.d);
+    s_->cells.resize(N * static_cast<size_t>(c.layers + 1) * c.d);
     return true;
 }
 
@@ -679,15 +724,17 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     }
 
     // 2. 嵌入 ×√d，複製到每條 lane
-    std::vector<float> S(T * nC), hid;
-    if (want_dump) hid.assign(static_cast<size_t>(L + 1) * T * d, 0.0f);
+    std::vector<float> S(T * nC);
+    const size_t cstride = static_cast<size_t>(L + 1) * d;  // 每個位置的 cells
+    s_->cells.resize(static_cast<size_t>(T0 + Tn) * cstride);
+    float* cells = s_->cells.data() + static_cast<size_t>(T0) * cstride;
     const float escale = static_cast<float>(std::sqrt(static_cast<double>(d)));
     pool.parallel_for(Tn, [&](int t, int) {
         float* s0 = S.data() + static_cast<size_t>(t) * nC;
         cpu::cq_dequant_row(embed_, ids[static_cast<size_t>(t)], d, s0);
         for (int i = 0; i < d; ++i) s0[i] *= escale;
         for (int k = 1; k < nl; ++k) std::memcpy(s0 + static_cast<size_t>(k) * d, s0, sizeof(float) * d);
-        if (want_dump) std::memcpy(hid.data() + static_cast<size_t>(t) * d, s0, sizeof(float) * d);
+        std::memcpy(cells + static_cast<size_t>(t) * cstride, s0, sizeof(float) * d);
     });
 
     // 3. 各層（architecture.py _ScanBody.advance）
@@ -734,13 +781,11 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
                     dst[k] = acc + hpi * (xt[k] - ut[k]);
                 }
             }
-            if (want_dump) {
-                float* hd = hid.data() + (static_cast<size_t>(l + 1) * T + t) * d;
-                for (int k = 0; k < d; ++k) {
-                    float sum = 0.0f;
-                    for (int i = 0; i < nl; ++i) sum += st[static_cast<size_t>(i) * d + k];
-                    hd[k] = sum / static_cast<float>(nl);
-                }
+            float* hd = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l + 1) * d;
+            for (int k = 0; k < d; ++k) {
+                float sum = 0.0f;
+                for (int i = 0; i < nl; ++i) sum += st[static_cast<size_t>(i) * d + k];
+                hd[k] = sum / static_cast<float>(nl);
             }
         });
     }
@@ -770,6 +815,10 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     if (want_dump) {
         if (!write_f32(dump + ".logits.f32", logits.data(), logits.size(), err)) return false;
+        std::vector<float> hid(static_cast<size_t>(L + 1) * T * d);  // (L+1, Tn, d)
+        for (int l = 0; l <= L; ++l)
+            for (size_t t = 0; t < T; ++t)
+                std::memcpy(hid.data() + (static_cast<size_t>(l) * T + t) * d, cells + t * cstride + static_cast<size_t>(l) * d, sizeof(float) * d);
         if (!write_f32(dump + ".hidden.f32", hid.data(), hid.size(), err)) return false;
         std::vector<float> eg;
         for (int s = 0; s < ns; ++s) {
@@ -778,6 +827,77 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         }
         if (!write_f32(dump + ".engram.f32", eg.data(), eg.size(), err)) return false;
     }
+    return true;
+}
+
+bool Model::confidence(float& logit, double& ms, std::string& err) {
+    const auto t_start = std::chrono::steady_clock::now();
+    const Config& c = cfg_;
+    if (!c.has_confidence) {
+        err = "this .cact has no confidence head";
+        return false;
+    }
+    const int T = length();
+    if (T == 0) {
+        err = "empty sequence";
+        return false;
+    }
+    const Probe& h = conf_;
+    const int d = c.d, L1 = c.layers + 1, M = L1 * h.k;
+    const size_t cstride = static_cast<size_t>(L1) * d;
+    const float* cells = s_->cells.data();
+    const double isd = 1.0 / std::sqrt(static_cast<double>(d));
+    const int pad = tok_len_ >= 8 ? static_cast<int>(rd<uint32_t>(tok_ + 4)) : 0;  // probe_pool 的 keep：PAD 位置不參與
+    if (std::all_of(tokens_.begin(), tokens_.end(), [&](int id) { return id == pad; })) {
+        err = "sequence has only padding";
+        return false;
+    }
+    // 1. 每個（層 l，探針 k）：對位置做 softmax 池化，_rms_unit 後乘 gain
+    std::vector<float> r(static_cast<size_t>(M) * d);
+    pool_->parallel_for(M, [&](int m, int) {
+        const int l = m / h.k;
+        const float* pr = h.probes.data() + static_cast<size_t>(m) * d;
+        std::vector<float> sc(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) {
+            const float* x = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l) * d;
+            double s = 0;
+            for (int i = 0; i < d; ++i) s += static_cast<double>(x[i]) * pr[i];
+            sc[static_cast<size_t>(t)] = tokens_[static_cast<size_t>(t)] == pad ? -INFINITY : static_cast<float>(s * isd);
+        }
+        softmax_inplace(sc.data(), T);
+        std::vector<double> acc(static_cast<size_t>(d), 0.0);
+        for (int t = 0; t < T; ++t) {
+            const float* x = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l) * d;
+            const double w = sc[static_cast<size_t>(t)];
+            for (int i = 0; i < d; ++i) acc[static_cast<size_t>(i)] += w * x[i];
+        }
+        float* dst = r.data() + static_cast<size_t>(m) * d;
+        for (int i = 0; i < d; ++i) dst[i] = static_cast<float>(acc[static_cast<size_t>(i)]);
+        zc_rms(dst, nullptr, dst, d);
+        for (int i = 0; i < d; ++i) dst[i] *= h.gain[static_cast<size_t>(m)];
+    });
+    // 2. 每個查詢：對 (l, k) 做 softmax 池化；3. 接成 q·d 維，投影
+    std::vector<float> pooled(static_cast<size_t>(h.q) * d), u(static_cast<size_t>(M));
+    for (int qi = 0; qi < h.q; ++qi) {
+        const float* qv = h.query.data() + static_cast<size_t>(qi) * d;
+        for (int m = 0; m < M; ++m) {
+            const float* rm = r.data() + static_cast<size_t>(m) * d;
+            double s = 0;
+            for (int i = 0; i < d; ++i) s += static_cast<double>(rm[i]) * qv[i];
+            u[static_cast<size_t>(m)] = static_cast<float>(s * isd) + h.row_bias[static_cast<size_t>(qi) * M + m];
+        }
+        softmax_inplace(u.data(), M);
+        std::vector<double> acc(static_cast<size_t>(d), 0.0);
+        for (int m = 0; m < M; ++m) {
+            const float* rm = r.data() + static_cast<size_t>(m) * d;
+            for (int i = 0; i < d; ++i) acc[static_cast<size_t>(i)] += static_cast<double>(u[static_cast<size_t>(m)]) * rm[i];
+        }
+        for (int i = 0; i < d; ++i) pooled[static_cast<size_t>(qi) * d + i] = static_cast<float>(acc[static_cast<size_t>(i)]);
+    }
+    double s = h.bias[0];
+    for (size_t i = 0; i < pooled.size(); ++i) s += static_cast<double>(pooled[i]) * h.proj[i];
+    logit = static_cast<float>(s);
+    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     return true;
 }
 

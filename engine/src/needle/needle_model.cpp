@@ -11,8 +11,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define NEEDLE_X86 1
+#define NEEDLE_AVX2 __attribute__((target("avx2,fma")))
+#endif
 
 namespace strata::needle {
 
@@ -20,7 +27,8 @@ namespace {
 
 constexpr uint32_t kTag = 0x05E12A84;                  // export.py TAG
 constexpr size_t kHeaderBytes = 49 * 4, kRecBytes = 44;  // "<48If"、"<BBHIIIIQQII"
-constexpr int kCondRank = 8;                            // architecture.py HADA_COND_RANK
+constexpr int kCondRank = 8;                            // architecture.py HADA_COND_RANK；cond8_avx2 依賴 8
+static_assert(kCondRank == 8, "cond8_avx2 assumes rank 8");
 enum : uint8_t { kFP16 = 1, kFP32 = 2, kCQ = 3, kRAW = 4 };
 
 struct Rec {
@@ -45,9 +53,42 @@ T rd(const uint8_t* p) {
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 // ZCRMSNorm：(1 + scale) · x / sqrt(mean(x²) + eps)；scale 為 nullptr 時是 _rms_unit。x 與 y 可為同一塊。
+// AVX2 版的部分和以 8 個 double 分道累加（float 平方在 double 裡是精確的），順序與逐項累加不同
+#ifdef NEEDLE_X86
+NEEDLE_AVX2 double sumsq_avx2(const float* x, int n) {
+    __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v)), hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
+        a0 = _mm256_fmadd_pd(lo, lo, a0);
+        a1 = _mm256_fmadd_pd(hi, hi, a1);
+    }
+    alignas(32) double t[4];
+    _mm256_store_pd(t, _mm256_add_pd(a0, a1));
+    double s = (t[0] + t[1]) + (t[2] + t[3]);
+    for (; i < n; ++i) s += static_cast<double>(x[i]) * x[i];
+    return s;
+}
+#endif
+
+bool use_avx2() {
+#ifdef NEEDLE_X86
+    static const bool v = strata::cpu::has_avx2_fma();
+    return v;
+#else
+    return false;
+#endif
+}
+
 void zc_rms(const float* x, const float* scale, float* y, int n, float eps = 1e-6f) {
     double s = 0;
-    for (int i = 0; i < n; ++i) s += static_cast<double>(x[i]) * x[i];
+#ifdef NEEDLE_X86
+    if (use_avx2())
+        s = sumsq_avx2(x, n);
+    else
+#endif
+        for (int i = 0; i < n; ++i) s += static_cast<double>(x[i]) * x[i];
     const float inv = static_cast<float>(1.0 / std::sqrt(s / n + eps));
     for (int i = 0; i < n; ++i) y[i] = (scale ? 1.0f + scale[i] : 1.0f) * x[i] * inv;
 }
@@ -64,30 +105,110 @@ void softmax_inplace(float* x, int n) {
     for (int i = 0; i < n; ++i) x[i] *= inv;
 }
 
-// architecture.py _sinkhorn：對數域交替正規化列與行，最後取 exp
+// architecture.py _sinkhorn：對數域交替正規化列與行，最後取 exp。這裡在線性域做同一件事：E = exp(m − 列最大值)，
+// 交替把列、行除以各自的和，與對數域減去 logsumexp 相同（每次正規化都把前一步的常數位移消掉），只需 n² 次 exp。
 void sinkhorn(float* m, int n, int iters) {
-    auto lse = [&](int start, int step) {
-        float mx = m[start];
-        for (int k = 1; k < n; ++k) mx = std::max(mx, m[start + k * step]);
-        double s = 0;
-        for (int k = 0; k < n; ++k) s += std::exp(static_cast<double>(m[start + k * step] - mx));
-        return mx + static_cast<float>(std::log(s));
-    };
+    double e[16 * 16];
+    if (n > 16) {
+        std::fprintf(stderr, "sinkhorn: n %d > 16\n", n);
+        std::abort();
+    }
+    for (int i = 0; i < n; ++i) {
+        float mx = m[i * n];
+        for (int j = 1; j < n; ++j) mx = std::max(mx, m[i * n + j]);
+        for (int j = 0; j < n; ++j) e[i * n + j] = std::exp(static_cast<double>(m[i * n + j] - mx));
+    }
     for (int it = 0; it < iters; ++it) {
         for (int i = 0; i < n; ++i) {
-            const float v = lse(i * n, 1);
-            for (int j = 0; j < n; ++j) m[i * n + j] -= v;
+            double s = 0;
+            for (int j = 0; j < n; ++j) s += e[i * n + j];
+            for (int j = 0; j < n; ++j) e[i * n + j] /= s;
         }
         for (int j = 0; j < n; ++j) {
-            const float v = lse(j, n);
-            for (int i = 0; i < n; ++i) m[i * n + j] -= v;
+            double s = 0;
+            for (int i = 0; i < n; ++i) s += e[i * n + j];
+            for (int i = 0; i < n; ++i) e[i * n + j] /= s;
         }
     }
-    for (int k = 0; k < n * n; ++k) m[k] = std::exp(m[k]);
+    for (int k = 0; k < n * n; ++k) m[k] = static_cast<float>(e[k]);
 }
+
+#ifdef NEEDLE_X86
+// mHC 的 lane 混合：st[i][k] = Σ_j M[i][j]·old[j][k] + hp[i]·(x[k] − u[k])，hd[k] = Σ_i st[i][k] / nl；j、i 由小到大，乘加用 FMA
+NEEDLE_AVX2 void lane_mix_avx2(const float* M, const float* old, const float* hp, const float* x, const float* u, float* st, float* hd, int nl, int d) {
+    const __m256 inv = _mm256_set1_ps(1.0f / static_cast<float>(nl));
+    for (int k = 0; k < d; k += 8) {
+        const __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(x + k), _mm256_loadu_ps(u + k));
+        __m256 sum = _mm256_setzero_ps();
+        for (int i = 0; i < nl; ++i) {
+            __m256 acc = _mm256_setzero_ps();
+            for (int j = 0; j < nl; ++j) acc = _mm256_fmadd_ps(_mm256_set1_ps(M[i * nl + j]), _mm256_loadu_ps(old + static_cast<size_t>(j) * d + k), acc);
+            const __m256 v = _mm256_fmadd_ps(_mm256_set1_ps(hp[i]), diff, acc);
+            _mm256_storeu_ps(st + static_cast<size_t>(i) * d + k, v);
+            sum = _mm256_add_ps(sum, v);
+        }
+        _mm256_storeu_ps(hd + k, _mm256_mul_ps(sum, inv));
+    }
+}
+
+// Hadamard MLP 的 rank-8 條件 logits：cl[r] = Σ_k h[k] · cv[k][r]，k 分 4 道累加
+NEEDLE_AVX2 void cond8_avx2(const float* h, const float* cv, int d, float* cl) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 4 <= d; k += 4) {
+        a0 = _mm256_fmadd_ps(_mm256_set1_ps(h[k]), _mm256_loadu_ps(cv + static_cast<size_t>(k) * 8), a0);
+        a1 = _mm256_fmadd_ps(_mm256_set1_ps(h[k + 1]), _mm256_loadu_ps(cv + static_cast<size_t>(k + 1) * 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_set1_ps(h[k + 2]), _mm256_loadu_ps(cv + static_cast<size_t>(k + 2) * 8), a2);
+        a3 = _mm256_fmadd_ps(_mm256_set1_ps(h[k + 3]), _mm256_loadu_ps(cv + static_cast<size_t>(k + 3) * 8), a3);
+    }
+    for (; k < d; ++k) a0 = _mm256_fmadd_ps(_mm256_set1_ps(h[k]), _mm256_loadu_ps(cv + static_cast<size_t>(k) * 8), a0);
+    _mm256_storeu_ps(cl, _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+}
+
+// ba = bb = 32 的 AVX2 版：t 的一列、out 的一列各以 4 個暫存器累加，加總順序與純量版相同（j、i 由小到大），乘加改用 FMA
+NEEDLE_AVX2 void kron32_avx2(const float* z, const float* a, const float* b, float* out) {
+    alignas(32) float t[32 * 32];
+    for (int i = 0; i < 32; ++i) {
+        __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps(), t2 = _mm256_setzero_ps(), t3 = _mm256_setzero_ps();
+        for (int j = 0; j < 32; ++j) {
+            const __m256 zij = _mm256_set1_ps(z[i * 32 + j]);
+            const float* br = b + j * 32;
+            t0 = _mm256_fmadd_ps(zij, _mm256_loadu_ps(br), t0);
+            t1 = _mm256_fmadd_ps(zij, _mm256_loadu_ps(br + 8), t1);
+            t2 = _mm256_fmadd_ps(zij, _mm256_loadu_ps(br + 16), t2);
+            t3 = _mm256_fmadd_ps(zij, _mm256_loadu_ps(br + 24), t3);
+        }
+        _mm256_store_ps(t + i * 32, t0);
+        _mm256_store_ps(t + i * 32 + 8, t1);
+        _mm256_store_ps(t + i * 32 + 16, t2);
+        _mm256_store_ps(t + i * 32 + 24, t3);
+    }
+    for (int k = 0; k < 32; ++k) {
+        __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps(), o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
+        for (int i = 0; i < 32; ++i) {
+            const __m256 aik = _mm256_set1_ps(a[i * 32 + k]);
+            const float* tr = t + i * 32;
+            o0 = _mm256_fmadd_ps(aik, _mm256_load_ps(tr), o0);
+            o1 = _mm256_fmadd_ps(aik, _mm256_load_ps(tr + 8), o1);
+            o2 = _mm256_fmadd_ps(aik, _mm256_load_ps(tr + 16), o2);
+            o3 = _mm256_fmadd_ps(aik, _mm256_load_ps(tr + 24), o3);
+        }
+        _mm256_storeu_ps(out + k * 32, o0);
+        _mm256_storeu_ps(out + k * 32 + 8, o1);
+        _mm256_storeu_ps(out + k * 32 + 16, o2);
+        _mm256_storeu_ps(out + k * 32 + 24, o3);
+    }
+}
+#endif
 
 // architecture.py _kron_apply：z 視為 (ba, bb)，out[k][l] = Σ_ij z[i][j] · a[i][k] · b[j][l]
 void kron_apply(const float* z, const float* a, const float* b, int ba, int bb, float* out) {
+#ifdef NEEDLE_X86
+    if (ba == 32 && bb == 32 && use_avx2()) {
+        kron32_avx2(z, a, b, out);
+        return;
+    }
+#endif
     thread_local std::vector<float> t;
     t.assign(static_cast<size_t>(ba) * bb, 0.0f);
     for (int i = 0; i < ba; ++i)
@@ -509,14 +630,36 @@ bool Model::truncate(int n, std::string& err) {
     return true;
 }
 
+namespace {
+double g_stage[Model::kStages];
+const char* const g_stage_names[Model::kStages] = {"engram", "embed", "mhc_norm", "mhc_gemm", "mhc_mix", "attention", "hada", "mhc_post", "head", "topk"};
+std::chrono::steady_clock::time_point g_tick;
+void stage_mark(int i) {
+    if (!cpu::profile().on) return;
+    const auto now = std::chrono::steady_clock::now();
+    g_stage[i] += std::chrono::duration<double, std::milli>(now - g_tick).count();
+    g_tick = now;
+}
+}  // namespace
+
+double* Model::stage_ms() { return g_stage; }
+const char* const* Model::stage_names() { return g_stage_names; }
+
 void Model::hada_mlp(int l, const float* h, float* out) const {
     const Layer& y = layers_[static_cast<size_t>(l)];
     const int d = cfg_.d, n = cfg_.hada_n;
     float cl[kCondRank];
-    for (int r = 0; r < kCondRank; ++r) cl[r] = 0.0f;
-    for (int k = 0; k < d; ++k) {
-        const float* cv = y.cond_v.data() + static_cast<size_t>(k) * kCondRank;
-        for (int r = 0; r < kCondRank; ++r) cl[r] += h[k] * cv[r];
+#ifdef NEEDLE_X86
+    if (use_avx2())
+        cond8_avx2(h, y.cond_v.data(), d, cl);
+    else
+#endif
+    {
+        for (int r = 0; r < kCondRank; ++r) cl[r] = 0.0f;
+        for (int k = 0; k < d; ++k) {
+            const float* cv = y.cond_v.data() + static_cast<size_t>(k) * kCondRank;
+            for (int r = 0; r < kCondRank; ++r) cl[r] += h[k] * cv[r];
+        }
     }
     softmax_inplace(cl, kCondRank);
     thread_local std::vector<float> z, t, cond;
@@ -531,10 +674,8 @@ void Model::hada_mlp(int l, const float* h, float* out) const {
     for (int k = 0; k < d; ++k) z[k] = y.d1[k] * h[k];
     kron_apply(z.data(), y.w1a.data(), y.w1b.data(), y.ba, y.bb, t.data());
     for (int k = 0; k < n; ++k) z[k] = t[p1_[k]];
-    for (int k = 0; k < n; ++k) {
-        const float a = y.d2[k] * cond[k] * z[k] + y.b2[k];
-        z[k] = a * sigmoid(a);
-    }
+    for (int k = 0; k < n; ++k) z[k] = y.d2[k] * cond[k] * z[k] + y.b2[k];
+    cpu::silu(z.data(), z.data(), n);
     kron_apply(z.data(), y.w2a.data(), y.w2b.data(), y.ba, y.bb, t.data());
     for (int k = 0; k < n; ++k) z[k] = t[p2_[k]];
     for (int k = 0; k < n; ++k) z[k] *= y.d3[k];
@@ -550,10 +691,8 @@ void Model::attention(int l, int T0, int Tn, const std::vector<float>& h, std::v
     const int d = c.d, Cq = c.heads * c.qk, Ck = c.kv_heads * c.qk, Cv = c.kv_heads * c.vd, Co = c.heads * c.vd;
     const size_t T = static_cast<size_t>(Tn);
     std::vector<float> qp(T * Cq), kp(T * Ck), vp(T * Cv), g(T * Co);
-    cpu::gemm(pool, Tn, Cq, d, h.data(), d, y.q, nullptr, qp.data(), Cq, false);
-    cpu::gemm(pool, Tn, Ck, d, h.data(), d, y.k, nullptr, kp.data(), Ck, false);
-    cpu::gemm(pool, Tn, Cv, d, h.data(), d, y.v, nullptr, vp.data(), Cv, false);
-    cpu::gemm(pool, Tn, Co, d, h.data(), d, y.g, nullptr, g.data(), Co, false);
+    const cpu::GemmOut qkvg[4] = {{y.q, Cq, nullptr, qp.data(), Cq}, {y.k, Ck, nullptr, kp.data(), Ck}, {y.v, Cv, nullptr, vp.data(), Cv}, {y.g, Co, nullptr, g.data(), Co}};
+    cpu::gemm_multi(pool, Tn, d, h.data(), d, qkvg, 4);
     S.qpre[l].insert(S.qpre[l].end(), qp.begin(), qp.end());
     S.kpre[l].insert(S.kpre[l].end(), kp.begin(), kp.end());
     S.vpre[l].insert(S.vpre[l].end(), vp.begin(), vp.end());
@@ -597,7 +736,7 @@ void Model::attention(int l, int T0, int Tn, const std::vector<float>& h, std::v
     const bool global = (c.global_mask >> l) & 1;
     cpu::attention_causal(pool, q.data(), Cq, S.kc[l].data(), Ck, S.vc[l].data(), Cv, att.data(), Co, Tn, T0, c.heads, c.kv_heads, c.qk, c.vd,
                           global ? 0 : c.window, 1.0f / std::sqrt(static_cast<float>(c.qk)));
-    for (size_t i = 0; i < att.size(); ++i) att[i] *= sigmoid(g[i]);
+    cpu::sigmoid_mul(g.data(), att.data(), static_cast<int>(att.size()));
     out.resize(T * d);
     cpu::gemm(pool, Tn, d, Co, att.data(), Co, y.o, nullptr, out.data(), d, false);
 }
@@ -629,6 +768,7 @@ void Model::block(int l, int T0, int Tn, std::vector<float>& x, const std::vecto
     std::vector<float> hbuf(T * d), a;
     pool.parallel_for(Tn, [&](int t, int) { zc_rms(x.data() + static_cast<size_t>(t) * d, y.norm_in.data(), hbuf.data() + static_cast<size_t>(t) * d, d); });
     attention(l, T0, Tn, hbuf, a);
+    stage_mark(5);
     pool.parallel_for(Tn, [&](int t, int) {
         float* at = a.data() + static_cast<size_t>(t) * d;
         float* xt = x.data() + static_cast<size_t>(t) * d;
@@ -641,10 +781,12 @@ void Model::block(int l, int T0, int Tn, std::vector<float>& x, const std::vecto
         hada_mlp(l, ht, m.data());
         for (int i = 0; i < d; ++i) xt[i] += m[i];
     });
+    stage_mark(6);
 }
 
 bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
+    g_tick = t_start;
     const Config& c = cfg_;
     if (ids.empty()) {
         err = "no token ids";
@@ -704,8 +846,8 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
                 }
             });
             ek[s].resize(T * d);
-            cpu::gemm(pool, Tn, d, Ke, e.data(), Ke, site.key, nullptr, ek[s].data(), d, false);
-            cpu::gemm(pool, Tn, d, Ke, e.data(), Ke, site.value, nullptr, vp.data(), d, false);
+            const cpu::GemmOut kv[2] = {{site.key, d, nullptr, ek[s].data(), d}, {site.value, d, nullptr, vp.data(), d}};
+            cpu::gemm_multi(pool, Tn, Ke, e.data(), Ke, kv, 2);
             std::vector<float>& hist = s_->evpre[static_cast<size_t>(s)];
             hist.insert(hist.end(), vp.begin(), vp.end());
             ev[s].assign(T * d, 0.0f);
@@ -723,6 +865,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         }
     }
 
+    stage_mark(0);
     // 2. 嵌入 ×√d，複製到每條 lane
     std::vector<float> S(T * nC);
     const size_t cstride = static_cast<size_t>(L + 1) * d;  // 每個位置的 cells
@@ -737,13 +880,17 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         std::memcpy(cells + static_cast<size_t>(t) * cstride, s0, sizeof(float) * d);
     });
 
+    stage_mark(1);
     // 3. 各層（architecture.py _ScanBody.advance）
     std::vector<float> nx(T * nC), hp(T * nl), hq(T * nl), hr(T * nl * nl), hpre(T * nl), hpost(T * nl), hres(T * nl * nl), u(T * d), x;
     for (int l = 0; l < L; ++l) {
         pool.parallel_for(Tn, [&](int t, int) { zc_rms(S.data() + static_cast<size_t>(t) * nC, nullptr, nx.data() + static_cast<size_t>(t) * nC, nC); });
-        cpu::gemm(pool, Tn, nl, nC, nx.data(), nC, cpu::cq_rows(phi_pre_, static_cast<int64_t>(l) * nl), nullptr, hp.data(), nl, false);
-        cpu::gemm(pool, Tn, nl, nC, nx.data(), nC, cpu::cq_rows(phi_post_, static_cast<int64_t>(l) * nl), nullptr, hq.data(), nl, false);
-        cpu::gemm(pool, Tn, nl * nl, nC, nx.data(), nC, cpu::cq_rows(phi_res_, static_cast<int64_t>(l) * nl * nl), nullptr, hr.data(), nl * nl, false);
+        stage_mark(2);
+        const cpu::GemmOut phi[3] = {{cpu::cq_rows(phi_pre_, static_cast<int64_t>(l) * nl), nl, nullptr, hp.data(), nl},
+                                     {cpu::cq_rows(phi_post_, static_cast<int64_t>(l) * nl), nl, nullptr, hq.data(), nl},
+                                     {cpu::cq_rows(phi_res_, static_cast<int64_t>(l) * nl * nl), nl * nl, nullptr, hr.data(), nl * nl}};
+        cpu::gemm_multi(pool, Tn, nC, nx.data(), nC, phi, 3);
+        stage_mark(3);
         const int lane = l % nl;
         pool.parallel_for(Tn, [&](int t, int) {
             const size_t tn = static_cast<size_t>(t) * nl, tnn = static_cast<size_t>(t) * nl * nl;
@@ -764,6 +911,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
             }
         });
         x = u;
+        stage_mark(4);
         block(l, T0, Tn, x, ek, ev);
         pool.parallel_for(Tn, [&](int t, int) {
             float* st = S.data() + static_cast<size_t>(t) * nC;
@@ -772,6 +920,13 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
             const float* M = hres.data() + static_cast<size_t>(t) * nl * nl;
             const float* xt = x.data() + static_cast<size_t>(t) * d;
             const float* ut = u.data() + static_cast<size_t>(t) * d;
+            float* hd = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l + 1) * d;
+#ifdef NEEDLE_X86
+            if (use_avx2() && d % 8 == 0) {
+                lane_mix_avx2(M, old.data(), hpost.data() + static_cast<size_t>(t) * nl, xt, ut, st, hd, nl, d);
+                return;
+            }
+#endif
             for (int i = 0; i < nl; ++i) {
                 float* dst = st + static_cast<size_t>(i) * d;
                 const float hpi = hpost[static_cast<size_t>(t) * nl + i];
@@ -781,13 +936,13 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
                     dst[k] = acc + hpi * (xt[k] - ut[k]);
                 }
             }
-            float* hd = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l + 1) * d;
             for (int k = 0; k < d; ++k) {
                 float sum = 0.0f;
                 for (int i = 0; i < nl; ++i) sum += st[static_cast<size_t>(i) * d + k];
                 hd[k] = sum / static_cast<float>(nl);
             }
         });
+        stage_mark(7);
     }
 
     // 4. lane 平均、final norm、綁定詞嵌入的輸出頭
@@ -804,6 +959,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         zc_rms(o, final_norm_.data(), o, d);
     }
     cpu::gemm(pool, nrows, V, d, xf.data(), d, embed_, nullptr, logits.data(), V, false);
+    stage_mark(8);
     const float* last = logits.data() + static_cast<size_t>(nrows - 1) * V;
     std::vector<int> idx(static_cast<size_t>(V));
     std::iota(idx.begin(), idx.end(), 0);
@@ -819,6 +975,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     out.top.clear();
     for (int i = 0; i < K; ++i) out.top.emplace_back(idx[static_cast<size_t>(i)], last[idx[static_cast<size_t>(i)]]);
     out.length = length();
+    stage_mark(9);
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     if (want_dump) {
         if (!write_f32(dump + ".logits.f32", logits.data(), logits.size(), err)) return false;

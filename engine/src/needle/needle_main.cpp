@@ -3,7 +3,8 @@
 // 用法：
 //   strata-needle --info MODEL.cact
 //   strata-needle --serve --model MODEL.cact [--threads N]
-//   strata-needle --bench MODEL.cact [--len L] [--gen G] [--iters N] [--threads N]
+//   strata-needle --bench MODEL.cact [--len L] [--gen G] [--iters N] [--threads N] [--profile]
+//   --profile：另印 prefill 與逐 token 解碼中 gemm、attention、norm、rope 的平均耗時與其餘部分
 //
 // 協定（每行一筆，與其他 Strata 引擎相同的行格式）。解碼由伺服器逐步驅動，文法限制、提示組成與分詞都在伺服器端：
 //   啟動  INFO engine=strata-needle-0 arch=needle layers=N d_model=N heads=N kv_heads=N vocab=N max_seq=N window=N global=… engram_sites=…
@@ -197,7 +198,7 @@ int serve(const std::string& path, int threads) {
 }
 
 // 合成輸入：L 個 token 的 prefill，再貪婪解碼 G 步；第一輪暖機不計，回報中位數
-int bench(const std::string& path, int threads, int len, int gen, int iters) {
+int bench(const std::string& path, int threads, int len, int gen, int iters, bool prof) {
     strata::needle::Model m;
     std::string err;
     if (!m.load(path, threads, err)) {
@@ -208,15 +209,32 @@ int bench(const std::string& path, int threads, int len, int gen, int iters) {
     std::vector<int> ids(static_cast<size_t>(len));
     for (int i = 0; i < len; ++i) ids[i] = 300 + (i * 7919) % (V - 600);
     std::vector<double> pre, dec;
+    // --profile：prefill 與解碼分開累計（第一輪暖機不計）
+    auto& P = strata::cpu::profile();
+    strata::cpu::Profile pp, pd;
+    double sp_stage[strata::needle::Model::kStages] = {}, sd_stage[strata::needle::Model::kStages] = {};
+    auto take_stages = [](double* acc) {
+        double* g = strata::needle::Model::stage_ms();
+        for (int i = 0; i < strata::needle::Model::kStages; ++i) acc[i] += g[i], g[i] = 0;
+    };
+    auto add = [](strata::cpu::Profile& a, const strata::cpu::Profile& b) {
+        a.gemm += b.gemm, a.attention += b.attention, a.norm += b.norm, a.rope += b.rope, a.gemm_calls += b.gemm_calls, a.pfor_calls += b.pfor_calls;
+    };
     for (int it = 0; it <= iters; ++it) {
         m.reset();
         strata::needle::Step st;
+        P = strata::cpu::Profile{};
+        P.on = prof && it > 0;
         if (!m.feed(ids, 1, "", st, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
         }
+        add(pp, P);
+        take_stages(sp_stage);
         const double p = st.ms;
         double d = 0;
+        P = strata::cpu::Profile{};
+        P.on = prof && it > 0;
         for (int g = 0; g < gen; ++g) {
             if (!m.feed({st.top[0].first}, 1, "", st, err)) {
                 std::fprintf(stderr, "%s\n", err.c_str());
@@ -224,14 +242,36 @@ int bench(const std::string& path, int threads, int len, int gen, int iters) {
             }
             d += st.ms;
         }
+        add(pd, P);
+        take_stages(sd_stage);
+        P.on = false;
         if (it == 0) continue;
         pre.push_back(p);
         if (gen) dec.push_back(d / gen);
     }
-    std::sort(pre.begin(), pre.end());
-    std::sort(dec.begin(), dec.end());
+    std::vector<double> pre_sorted = pre, dec_sorted = dec;
+    std::sort(pre_sorted.begin(), pre_sorted.end());
+    std::sort(dec_sorted.begin(), dec_sorted.end());
     std::printf("BENCH len=%d gen=%d threads=%d iters=%d prefill_median_ms=%.3f decode_median_ms_per_token=%.3f\n", len, gen, m.threads(), iters,
-                pre[pre.size() / 2], dec.empty() ? 0.0 : dec[dec.size() / 2]);
+                pre_sorted[pre_sorted.size() / 2], dec_sorted.empty() ? 0.0 : dec_sorted[dec_sorted.size() / 2]);
+    if (prof) {
+        auto line = [](const char* what, const strata::cpu::Profile& q, double n, double mean) {
+            std::printf("PROFILE %s mean_ms=%.3f gemm=%.3f attention=%.3f norm=%.3f rope=%.3f other=%.3f gemm_calls=%.1f pfor_calls=%.1f\n", what, mean, q.gemm / n,
+                        q.attention / n, q.norm / n, q.rope / n, mean - (q.gemm + q.attention + q.norm + q.rope) / n, q.gemm_calls / n, q.pfor_calls / n);
+        };
+        double sp = 0, sd = 0;
+        for (double x : pre) sp += x;
+        for (double x : dec) sd += x;
+        line("prefill", pp, iters, sp / iters);
+        if (gen > 0) line("decode_per_token", pd, static_cast<double>(iters) * gen, sd / iters);
+        auto stages = [](const char* what, const double* a, double n) {
+            std::printf("STAGES %s", what);
+            for (int i = 0; i < strata::needle::Model::kStages; ++i) std::printf(" %s=%.3f", strata::needle::Model::stage_names()[i], a[i] / n);
+            std::printf("\n");
+        };
+        stages("prefill", sp_stage, iters);
+        if (gen > 0) stages("decode_per_token", sd_stage, static_cast<double>(iters) * gen);
+    }
     return 0;
 }
 
@@ -239,7 +279,7 @@ int usage() {
     std::fprintf(stderr,
                  "strata-needle --info MODEL.cact\n"
                  "strata-needle --serve --model MODEL.cact [--threads N]\n"
-                 "strata-needle --bench MODEL.cact [--len L] [--gen G] [--iters N] [--threads N]\n");
+                 "strata-needle --bench MODEL.cact [--len L] [--gen G] [--iters N] [--threads N] [--profile]\n");
     return 2;
 }
 
@@ -247,7 +287,7 @@ int usage() {
 
 int main(int argc, char** argv) {
     std::string info_path, model, bench_path;
-    bool serve_mode = false;
+    bool serve_mode = false, prof = false;
     long long threads = 4, len = 256, gen = 32, iters = 5;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -260,6 +300,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--info") info_path = val();
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--profile") prof = true;
         else if (a == "--model") model = val();
         else if (a == "--bench") bench_path = val();
         else if (a == "--threads") num(threads, 1, 256);
@@ -269,7 +310,7 @@ int main(int argc, char** argv) {
         else return usage();
     }
     if (!info_path.empty()) return info(info_path);
-    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(gen), static_cast<int>(iters));
+    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(gen), static_cast<int>(iters), prof);
     if (serve_mode && !model.empty()) return serve(model, static_cast<int>(threads));
     return usage();
 }

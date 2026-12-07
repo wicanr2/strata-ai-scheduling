@@ -40,7 +40,7 @@ private:
     const std::function<void(int, int)>* fn_ = nullptr;
     int n_ = 0;
     std::atomic<int> next_{0};
-    // 工作者等新一代、主執行緒等 running_ 歸零時，先自旋約 200 µs 再改用 condvar 睡眠，
+    // 工作者等新一代、主執行緒等 running_ 歸零時，先自旋（上限 STRATA_POOL_SPIN_US，預設 2000 µs）再改用 condvar 睡眠，
     // 省下每次 parallel_for 的喚醒延遲（一次前向有數百次）。generation_ 以 release 遞增，發布 fn_、n_、running_、stop_。
     std::atomic<int> running_{0};
     std::atomic<uint64_t> generation_{0};
@@ -68,7 +68,7 @@ struct WRef {
 struct Profile {
     bool on = false;
     double gemm = 0, attention = 0, norm = 0, rope = 0;
-    long gemm_calls = 0;
+    long gemm_calls = 0, pfor_calls = 0;  // pfor_calls：真正分派到執行緒池的 parallel_for 次數
 };
 Profile& profile();
 
@@ -81,6 +81,18 @@ float f16_to_f32(uint16_t v);  // IEEE half，含次正規數
 // CQ 權重不展開：先把 A 每 group 個乘上 H（A' = A·H），打包 panel 時只做碼本查表乘範數。
 // A·W(n)ᵀ = Σ_g a_g · (c_g H) = Σ_g (a_g H) · c_g，與先解量化 W 的結果相同。
 void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc, bool add);
+
+// 多個權重共用同一個輸入 A（M 列、K 欄）：outs[i].C[m, n] = bias + Σ_k A[m, k] · outs[i].W(n, k)，不累加。
+// M ≤ 4 且全部是同一 group 的 2／4-bit CQ 時，A 只旋轉一次、所有輸出列一次分派（解碼時省下逐個 gemm 的旋轉與分派）；
+// 其他情況依序呼叫 gemm，結果與逐個呼叫相同。
+struct GemmOut {
+    WRef W;
+    int N;
+    const float* bias;
+    float* C;
+    int64_t ldc;
+};
+void gemm_multi(ThreadPool& pool, int M, int K, const float* A, int64_t lda, const GemmOut* outs, int n_outs);
 
 // CQ 權重的子矩陣：從第 row0 列起
 WRef cq_rows(const WRef& W, int64_t row0);
@@ -96,6 +108,10 @@ float gelu_erf(float x);
 // out[i] = gelu_erf(u[i]) · gate[i]，i ∈ [0, n)。有 AVX2 時 erf 改用 PyTorch 向量化 erf 的同一公式
 //（Abramowitz–Stegun 7.1.26，絕對誤差 ≤ 1.5e-7），否則逐元素呼叫 gelu_erf。
 void gelu_mul(const float* u, const float* gate, float* out, int n);
+// x[i] *= sigmoid(g[i])；y[i] = x[i] · sigmoid(x[i])（SiLU，x 與 y 可為同一塊）。sigmoid(v) = 1 / (1 + exp(−v))。
+// AVX2 版的 exp 是 Cephes 多項式，與 std::exp 差在最後一兩位。
+void sigmoid_mul(const float* g, float* x, int n);
+void silu(const float* x, float* y, int n);
 
 // 雙向多頭注意力，每個查詢只看 |i - j| ≤ half_window 的鍵（half_window < 0 表示全域）。
 // q、k、v、out 都是 [L, H*D] 列優先，第 h 頭佔 [h*D, (h+1)*D)。key_valid 為 nullptr 時全部有效。

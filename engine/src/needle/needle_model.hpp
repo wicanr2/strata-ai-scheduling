@@ -63,6 +63,11 @@ public:
     // 分數是 sigmoid(logit)。cells 在 feed 時逐位置保存，每個 token 占 (L+1)·d 個 float。
     bool confidence(float& logit, double& ms, std::string& err);
 
+    // cpu::profile().on 時，feed 依階段累計牆鐘毫秒（含其中的 gemm 與注意力）。名稱見 stage_names()。
+    static constexpr int kStages = 10;
+    static double* stage_ms();
+    static const char* const* stage_names();
+
 private:
     struct Layer;
     struct Site;

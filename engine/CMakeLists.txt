@@ -994,6 +994,12 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
+# ---- strata-laya：Laya 決策模型（System 1，CPU）。預設關閉；也可獨立建置：`cmake -S engine/src/laya -B build-laya` ----
+option(STRATA_BUILD_LAYA "Build strata-laya: Laya decision model engine (CPU)" OFF)
+if(STRATA_BUILD_LAYA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/laya/CMakeLists.txt")
+  add_subdirectory(src/laya laya)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)

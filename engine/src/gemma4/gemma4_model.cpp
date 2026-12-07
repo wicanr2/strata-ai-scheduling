@@ -1,4 +1,4 @@
-// strata-gemma4 的主機端：讀 GGUF、配置 GPU 記憶體、逐 chunk 排 kernel。
+// strata-gemma4 的主機端：讀 GGUF、配置 GPU 記憶體、逐次前向排 kernel；多條序列、LoRA。
 // 前向定義對照 HF transformers 5.26 的 modeling_gemma4.py（Gemma4TextModel、Gemma4TextDecoderLayer、Gemma4TextAttention）
 // 與 llama.cpp 3cf03257 的 src/models/gemma4.cpp。
 #include "gemma4_model.hpp"
@@ -9,11 +9,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <numeric>
 
 namespace strata::gemma4 {
@@ -139,9 +141,150 @@ bool read_config(const GgufFile& f, Config& c, std::string& err) {
     return true;
 }
 
+// LoRA 能掛的投影；GGUF 張量名 blk.<l>.<名稱>.weight.lora_a|lora_b（llama.cpp convert_lora_to_gguf.py）
+enum Proj { kQ = 0, kK, kV, kO, kProjCount };
+const char* const kProjName[kProjCount] = {"attn_q", "attn_k", "attn_v", "attn_output"};
+
+// 第 l 層投影 p 的輸入、輸出維度
+void proj_dims(const Config& c, int l, int p, int& din, int& dout) {
+    const int hd = c.swa[l] ? kHeadSwa : kHeadFull;
+    if (p == kQ) {
+        din = kHidden;
+        dout = kHeads * hd;
+    } else if (p == kO) {
+        din = kHeads * hd;
+        dout = kHidden;
+    } else {
+        din = kHidden;
+        dout = kKvHeads * hd;
+    }
+}
+
+bool parse_lora_name(const std::string& n, int& l, int& p, bool& is_a) {
+    if (n.rfind("blk.", 0) != 0) return false;
+    size_t i = 4;
+    int v = 0;
+    while (i < n.size() && i < 7 && std::isdigit(static_cast<unsigned char>(n[i]))) v = v * 10 + (n[i++] - '0');
+    if (i == 4 || i >= n.size() || n[i] != '.' || v >= kLayers) return false;
+    const std::string rest = n.substr(i + 1);
+    for (int k = 0; k < kProjCount; ++k) {
+        const std::string base = std::string(kProjName[k]) + ".weight.lora_";
+        if (rest == base + "a" || rest == base + "b") {
+            l = v;
+            p = k;
+            is_a = rest.back() == 'a';
+            return true;
+        }
+    }
+    return false;
+}
+
+struct LoraFile {
+    LoraSpec spec;
+    std::unique_ptr<GgufFile> f;
+    const TensorInfo* a[kProjCount][kLayers] = {};
+    const TensorInfo* b[kProjCount][kLayers] = {};
+    float alpha = 0;
+    int pairs = 0, rank = 0;
+    size_t bytes = 0;
+};
+
+// 核對 adapter GGUF：arch、type，只含本引擎會用到的 (層, 投影)，a、b 成對、F32、形狀相符。
+// 有任何張量用不到就拒絕，不默默略過。
+bool open_lora(const Config& c, const LoraSpec& sp, LoraFile& lf, std::string& err) {
+    lf.spec = sp;
+    const std::string who = "LoRA " + sp.name + ": ";
+    try {
+        lf.f = std::make_unique<GgufFile>(sp.path);
+    } catch (const std::exception& e) {
+        err = who + e.what();
+        return false;
+    }
+    const GgufFile& f = *lf.f;
+    auto str = [&](const char* key) {
+        const MetaValue* m = f.get(key);
+        return m && m->type == MetaType::STRING ? m->s : std::string();
+    };
+    if (str("general.architecture") != "gemma4" || str("general.type") != "adapter" || str("adapter.type") != "lora") {
+        err = who + "不是 gemma4 的 LoRA adapter GGUF";
+        return false;
+    }
+    double alpha = 0;
+    if (!meta_num(f, "adapter.lora.alpha", alpha, err)) {
+        err = who + err;
+        return false;
+    }
+    lf.alpha = static_cast<float>(alpha);
+    for (const TensorInfo& t : f.tensors()) {
+        int l = -1, p = -1;
+        bool is_a = false;
+        if (!parse_lora_name(t.name, l, p, is_a)) {
+            err = who + "不支援的張量 " + t.name;
+            return false;
+        }
+        if (l >= kKvLayers && (p == kK || p == kV)) {
+            err = who + t.name + " 在共用 KV 的層，這些層不算 k、v";
+            return false;
+        }
+        if (std::strcmp(t.type_name(), "F32") != 0) {
+            err = who + t.name + " 的型別是 " + t.type_name() + "，要 F32";
+            return false;
+        }
+        (is_a ? lf.a : lf.b)[p][l] = &t;
+    }
+    for (int p = 0; p < kProjCount; ++p)
+        for (int l = 0; l < kLayers; ++l) {
+            const TensorInfo* A = lf.a[p][l];
+            const TensorInfo* B = lf.b[p][l];
+            if (!A && !B) continue;
+            const std::string nm = "blk." + std::to_string(l) + "." + kProjName[p];
+            if (!A || !B) {
+                err = who + nm + " 的 lora_a、lora_b 不成對";
+                return false;
+            }
+            int din = 0, dout = 0;
+            proj_dims(c, l, p, din, dout);
+            // GGUF 形狀 dim0 變化最快：lora_a [din, r] 即 r 列、每列 din 個值；lora_b [r, dout] 即 dout 列、每列 r 個值
+            if (A->shape.size() != 2 || B->shape.size() != 2 || A->shape[0] != static_cast<uint64_t>(din) || B->shape[1] != static_cast<uint64_t>(dout) ||
+                A->shape[1] != B->shape[0] || A->shape[1] < 1 || A->shape[1] > static_cast<uint64_t>(kMaxLoraRank)) {
+                err = who + nm + " 的形狀不符（或 rank 超過 " + std::to_string(kMaxLoraRank) + "）";
+                return false;
+            }
+            const int r = static_cast<int>(A->shape[1]);
+            lf.rank = std::max(lf.rank, r);
+            lf.bytes += static_cast<size_t>(din + dout) * r * 4;
+            ++lf.pairs;
+        }
+    if (lf.pairs == 0) {
+        err = who + "沒有任何 LoRA 張量";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 struct Model::Impl {
+    struct LoraMat {
+        float* a = nullptr;  // [r][din]
+        float* b = nullptr;  // [dout][r]
+        int r = 0;
+        float s = 0;  // scale·alpha/r
+    };
+    struct Adapter {
+        LoraMat m[kProjCount][kLayers];
+    };
+    struct Seq {
+        float* kc[kKvLayers] = {};  // 滑動層 [ring][kv_heads][256]，全域層 [ctx][kv_heads][512]
+        float* vc[kKvLayers] = {};
+        int len = 0;
+        int lora = -1;
+    };
+    // 一次前向裡同一條序列的連續列：本批第 row0..row0+M-1 列，位置 pos0..pos0+M-1
+    struct Piece {
+        int seq, row0, M, pos0;
+    };
+
     std::unique_ptr<GgufFile> f;
     Config c;
     Layer L[kLayers];
@@ -151,11 +294,14 @@ struct Model::Impl {
     const uint16_t* ple_table = nullptr;  // host mmap，[vocab][10752]
     float* inv_swa = nullptr;             // [128]
     float* inv_full = nullptr;            // [256]
-    float* kc[kKvLayers] = {};
-    float* vc[kKvLayers] = {};
+    Seq sq[kMaxSeqs];
+    std::vector<Adapter> ad;
+    std::vector<LoraInfo> ainfo;
     float* x = nullptr;
     float* xn = nullptr;
     float* q = nullptr;
+    float* kt = nullptr;
+    float* vt = nullptr;
     float* att = nullptr;
     float* o = nullptr;
     float* g = nullptr;
@@ -163,16 +309,17 @@ struct Model::Impl {
     float* ple_all = nullptr;
     float* ple_tmp = nullptr;
     float* pg = nullptr;
+    float* lt = nullptr;
+    float* lastx = nullptr;
     float* logits = nullptr;
     uint16_t* ple_tok_d = nullptr;
     uint16_t* ple_tok_h = nullptr;  // pinned
-    float* logits_h = nullptr;      // pinned
+    float* logits_h = nullptr;      // pinned，[n_seq][vocab]
     int* ids_d = nullptr;
     int* pos_d = nullptr;
     int* amax_d = nullptr;
-    int len = 0;
     cudaStream_t s = nullptr;
-    size_t wbytes = 0, sbytes = 0;
+    size_t wbytes = 0, sbytes = 0, lbytes = 0;
     std::vector<void*> dev, host;
     static constexpr int kLogitRows = 64;
 
@@ -186,6 +333,12 @@ struct Model::Impl {
     bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
         if (e == cudaSuccess) return true;
         err = std::string(what) + ": " + cudaGetErrorString(e);
+        return false;
+    }
+
+    bool seq_ok(int seq, std::string& err) const {
+        if (seq >= 0 && seq < c.n_seq) return true;
+        err = "序列編號 " + std::to_string(seq) + " 超出 0.." + std::to_string(c.n_seq - 1);
         return false;
     }
 
@@ -240,8 +393,14 @@ struct Model::Impl {
         return cuda_ok(cudaMemcpy(d, f->tensor_data(*t), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
     }
 
-    // 預估 GPU 用量（權重＋KV＋啟動值），載入前與 cudaMemGetInfo 比對
-    size_t estimate(int max_seq, int chunk) const {
+    bool upload_f32(const GgufFile& g, const TensorInfo& t, float*& d, std::string& err) {
+        const size_t n = static_cast<size_t>(t.shape[0]) * t.shape[1];
+        if (!dalloc(d, n, lbytes, err)) return false;
+        return cuda_ok(cudaMemcpy(d, g.tensor_data(t), n * 4, cudaMemcpyHostToDevice), t.name.c_str(), err);
+    }
+
+    // 預估 GPU 用量（權重＋各序列 KV＋啟動值＋LoRA），載入前與 cudaMemGetInfo 比對
+    size_t estimate(size_t lora_bytes) const {
         size_t w = (static_cast<size_t>(kVocab) + kPleRow) * kHidden * 2;
         size_t st = 0;
         for (int l = 0; l < kLayers; ++l) {
@@ -249,13 +408,14 @@ struct Model::Impl {
             w += (2 * kHeads * hd * kHidden + 3ull * kFF * kHidden + 2ull * kPle * kHidden) * 2;
             if (l < kKvLayers) {
                 w += 2 * kKvHeads * hd * kHidden * 2;
-                st += 2 * static_cast<size_t>(max_seq) * kKvHeads * hd * 4;
+                const size_t rows = c.swa[l] ? c.ring : c.max_seq;
+                st += static_cast<size_t>(c.n_seq) * 2 * rows * kKvHeads * hd * 4;
             }
         }
-        const size_t C = chunk;
-        st += C * (3ull * kHidden + 2ull * kHeads * kHeadFull + 2ull * kFF + 2ull * kPleRow + kPle) * 4 + C * kPleRow * 2 +
-              static_cast<size_t>(kLogitRows) * kVocab * 4;
-        return w + st;
+        const size_t C = c.chunk;
+        st += C * (3ull * kHidden + 2ull * kHeads * kHeadFull + 2ull * kKvHeads * kHeadFull + 2ull * kFF + 2ull * kPleRow + kPle + kMaxLoraRank) * 4 +
+              C * kPleRow * 2 + static_cast<size_t>(kLogitRows) * kVocab * 4 + static_cast<size_t>(kMaxSeqs) * kHidden * 4;
+        return w + st + lora_bytes;
     }
 
     void snapshot(int layer, const float* src, float* hid, int c0, int M, int n) {
@@ -264,11 +424,25 @@ struct Model::Impl {
                 cudaMemcpyAsync(hid + (static_cast<size_t>(i) * n + c0) * kHidden, src, static_cast<size_t>(M) * kHidden * 4, cudaMemcpyDeviceToHost, s);
     }
 
-    bool chunk_forward(const int* ids, int M, int pos0, bool want, float* hid, int c0, int n, int* amax, std::string& err) {
-        // 上一個 chunk 可能還在用 ple_tok_h（pinned、非同步 H2D），先等 stream 清空再覆寫
+    // out[row0 段] += 各段所綁 LoRA 的 B·A·in；沒綁或該 (層, 投影) 沒有 LoRA 的段不動
+    void lora(const std::vector<Piece>& pcs, int p, int l, const float* in, int din, float* out, int dout) {
+        for (const Piece& pc : pcs) {
+            const int a = sq[pc.seq].lora;
+            if (a < 0) continue;
+            const LoraMat& lm = ad[a].m[p][l];
+            if (!lm.a) continue;
+            k::lora_down(in + static_cast<size_t>(pc.row0) * din, lm.a, lt, pc.M, din, lm.r, s);
+            k::lora_up(lt, lm.b, out + static_cast<size_t>(pc.row0) * dout, pc.M, dout, lm.r, lm.s, s);
+        }
+    }
+
+    // 一次前向，M 列。want（dump）只在單段時使用。
+    bool forward(const int* ids, const std::vector<Piece>& pcs, int M, bool want, float* hid, int c0, int n, int* amax, std::string& err) {
+        // 上一次前向可能還在用 ple_tok_h（pinned、非同步 H2D），先等 stream 清空再覆寫
         if (!cuda_ok(cudaStreamSynchronize(s), "sync", err)) return false;
         std::vector<int> pos(static_cast<size_t>(M));
-        for (int m = 0; m < M; ++m) pos[m] = pos0 + m;
+        for (const Piece& pc : pcs)
+            for (int m = 0; m < pc.M; ++m) pos[pc.row0 + m] = pc.pos0 + m;
         for (int m = 0; m < M; ++m)
             std::memcpy(ple_tok_h + static_cast<size_t>(m) * kPleRow, ple_table + static_cast<size_t>(ids[m]) * kPleRow, kPleRow * 2);
         cudaMemcpyAsync(ids_d, ids, static_cast<size_t>(M) * 4, cudaMemcpyHostToDevice, s);
@@ -297,23 +471,33 @@ struct Model::Impl {
             const Layer& Ly = L[l];
             const int hd = Ly.hd, qd = kHeads * hd, kvd = kKvHeads * hd;
             const float* inv = c.swa[l] ? inv_swa : inv_full;
+            const int ring = c.swa[l] ? c.ring : 0;
             k::rmsnorm(x, Ly.attn_norm, xn, M, kHidden, eps, s);
             k::gemm_bf16w(xn, Ly.q.d, q, M, qd, kHidden, s);
+            lora(pcs, kQ, l, xn, kHidden, q, qd);
             k::rmsnorm(q, Ly.q_norm, q, M * kHeads, hd, eps, s);
             k::rope_neox(q, pos_d, inv, M, kHeads, hd, s);
             if (l < kKvLayers) {
-                // k、v 直接寫進快取的 [pos0, pos0+M) 列
-                float* kd = kc[l] + static_cast<size_t>(pos0) * kvd;
-                float* vd = vc[l] + static_cast<size_t>(pos0) * kvd;
-                k::gemm_bf16w(xn, Ly.k.d, kd, M, kvd, kHidden, s);
-                k::rmsnorm(kd, Ly.k_norm, kd, M * kKvHeads, hd, eps, s);
-                k::rope_neox(kd, pos_d, inv, M, kKvHeads, hd, s);
-                k::gemm_bf16w(xn, Ly.v.d, vd, M, kvd, kHidden, s);
-                k::rmsnorm(vd, nullptr, vd, M * kKvHeads, hd, eps, s);
+                k::gemm_bf16w(xn, Ly.k.d, kt, M, kvd, kHidden, s);
+                lora(pcs, kK, l, xn, kHidden, kt, kvd);
+                k::rmsnorm(kt, Ly.k_norm, kt, M * kKvHeads, hd, eps, s);
+                k::rope_neox(kt, pos_d, inv, M, kKvHeads, hd, s);
+                k::gemm_bf16w(xn, Ly.v.d, vt, M, kvd, kHidden, s);
+                lora(pcs, kV, l, xn, kHidden, vt, kvd);
+                k::rmsnorm(vt, nullptr, vt, M * kKvHeads, hd, eps, s);
+                for (const Piece& pc : pcs) {
+                    const size_t off = static_cast<size_t>(pc.row0) * kvd;
+                    k::scatter_rows(kt + off, sq[pc.seq].kc[l], pc.M, kvd, pc.pos0, ring, s);
+                    k::scatter_rows(vt + off, sq[pc.seq].vc[l], pc.M, kvd, pc.pos0, ring, s);
+                }
             }
             const int src = c.kv_src[l];
-            k::attention(q, kc[src], vc[src], att, M, pos0, kHeads, kKvHeads, hd, c.swa[l] ? kWindow : 0, s);
+            for (const Piece& pc : pcs) {
+                const size_t off = static_cast<size_t>(pc.row0) * qd;
+                k::attention(q + off, sq[pc.seq].kc[src], sq[pc.seq].vc[src], att + off, pc.M, pc.pos0, kHeads, kKvHeads, hd, c.swa[l] ? kWindow : 0, ring, s);
+            }
             k::gemm_bf16w(att, Ly.o.d, o, M, kHidden, qd, s);
+            lora(pcs, kO, l, att, qd, o, kHidden);
             k::rmsnorm_add(o, Ly.post_attn, x, M, kHidden, eps, s);
 
             k::rmsnorm(x, Ly.ffn_norm, xn, M, kHidden, eps, s);
@@ -343,6 +527,39 @@ struct Model::Impl {
         }
         return cuda_ok(cudaGetLastError(), "kernel launch", err);
     }
+
+    // logits 的 top-k 與 logsumexp（host，double 累加）
+    static void fill_step(const float* lg, int topk, Step& out) {
+        double mx = -INFINITY;
+        for (int i = 0; i < kVocab; ++i) mx = std::max(mx, static_cast<double>(lg[i]));
+        double se = 0;
+        for (int i = 0; i < kVocab; ++i) se += std::exp(static_cast<double>(lg[i]) - mx);
+        out.lse = static_cast<float>(mx + std::log(se));
+        const int K = std::max(1, std::min(topk, kVocab));
+        std::vector<int> idx(kVocab);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+        out.top.clear();
+        for (int i = 0; i < K; ++i) out.top.emplace_back(idx[i], lg[idx[i]]);
+    }
+
+    bool check_ids(const std::vector<int>& ids, int seq, std::string& err) const {
+        if (ids.empty()) {
+            err = "空的 token 清單";
+            return false;
+        }
+        for (int id : ids)
+            if (id < 0 || id >= kVocab) {
+                err = "token id 超出詞表";
+                return false;
+            }
+        const size_t total = static_cast<size_t>(sq[seq].len) + ids.size();
+        if (total > static_cast<size_t>(c.max_seq)) {
+            err = "序列 " + std::to_string(seq) + " 長度 " + std::to_string(total) + " 超過 ctx " + std::to_string(c.max_seq);
+            return false;
+        }
+        return true;
+    }
 };
 
 Model::Model() = default;
@@ -369,7 +586,7 @@ bool Model::inspect(const std::string& path, std::string& summary, std::string& 
     }
 }
 
-bool Model::load(const std::string& path, int max_seq, int chunk, std::string& err) {
+bool Model::load(const std::string& path, int max_seq, int chunk, int n_seq, const std::vector<LoraSpec>& loras, std::string& err) {
     p_ = std::make_unique<Impl>();
     Impl& P = *p_;
     try {
@@ -380,12 +597,33 @@ bool Model::load(const std::string& path, int max_seq, int chunk, std::string& e
     }
     Config& c = P.c;
     if (!read_config(*P.f, c, err)) return false;
-    if (max_seq < 1 || chunk < 1 || chunk > max_seq) {
-        err = "ctx 或 chunk 不合法";
+    if (max_seq < 1 || chunk < 1 || chunk > max_seq || n_seq < 1 || n_seq > kMaxSeqs) {
+        err = "ctx、chunk 或序列數不合法";
         return false;
     }
     c.max_seq = max_seq;
     c.chunk = chunk;
+    c.n_seq = n_seq;
+    // 滑動層的第 p 個位置存在第 p % ring 列。一次前向寫入至多 chunk 個位置，其中最早一列要看到前 window-1 個位置，
+    // 所以 ring ≥ window + chunk - 1 就不會覆蓋到還要讀的列
+    c.ring = std::min(max_seq, kWindow + chunk);
+
+    std::vector<LoraFile> lfs(loras.size());
+    size_t lora_bytes = 0;
+    for (size_t i = 0; i < loras.size(); ++i) {
+        const std::string& nm = loras[i].name;
+        if (nm.empty() || nm == "none") {
+            err = "LoRA 名稱不可為空或 none";
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j)
+            if (loras[j].name == nm) {
+                err = "LoRA 名稱重複：" + nm;
+                return false;
+            }
+        if (!open_lora(c, loras[i], lfs[i], err)) return false;
+        lora_bytes += lfs[i].bytes;
+    }
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
@@ -398,7 +636,7 @@ bool Model::load(const std::string& path, int max_seq, int chunk, std::string& e
     c.gpu = prop.name;
     size_t free_b = 0, total_b = 0;
     if (!P.cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) return false;
-    const size_t need = P.estimate(max_seq, chunk) + (256ull << 20);
+    const size_t need = P.estimate(lora_bytes) + (256ull << 20);
     if (free_b < need) {
         err = fmt("GPU 可用 %.0f MiB，需要約 %.0f MiB", free_b / 1048576.0, need / 1048576.0);
         return false;
@@ -448,39 +686,96 @@ bool Model::load(const std::string& path, int max_seq, int chunk, std::string& e
         !P.cuda_ok(cudaMemcpy(P.inv_full, inv_f.data(), inv_f.size() * 4, cudaMemcpyHostToDevice), "rope", err))
         return false;
 
-    for (int l = 0; l < kKvLayers; ++l) {
-        const size_t n = static_cast<size_t>(max_seq) * kKvHeads * P.L[l].hd;
-        if (!P.dalloc(P.kc[l], n, P.sbytes, err) || !P.dalloc(P.vc[l], n, P.sbytes, err)) return false;
+    // LoRA：scale = 使用者倍率·alpha/rank（alpha 為 0 時只用倍率，同 llama.cpp）
+    P.ad.resize(lfs.size());
+    for (size_t i = 0; i < lfs.size(); ++i) {
+        const LoraFile& lf = lfs[i];
+        for (int p = 0; p < kProjCount; ++p)
+            for (int l = 0; l < kLayers; ++l) {
+                if (!lf.a[p][l]) continue;
+                Impl::LoraMat& lm = P.ad[i].m[p][l];
+                lm.r = static_cast<int>(lf.a[p][l]->shape[1]);
+                lm.s = lf.spec.scale * (lf.alpha != 0.f ? lf.alpha / static_cast<float>(lm.r) : 1.f);
+                if (!P.upload_f32(*lf.f, *lf.a[p][l], lm.a, err) || !P.upload_f32(*lf.f, *lf.b[p][l], lm.b, err)) return false;
+            }
+        LoraInfo inf;
+        inf.name = lf.spec.name;
+        inf.pairs = lf.pairs;
+        inf.rank = lf.rank;
+        inf.alpha = lf.alpha;
+        inf.scale = lf.spec.scale;
+        P.ainfo.push_back(inf);
     }
+
+    for (int sidx = 0; sidx < n_seq; ++sidx)
+        for (int l = 0; l < kKvLayers; ++l) {
+            const size_t rows = c.swa[l] ? c.ring : c.max_seq;
+            const size_t n = rows * kKvHeads * P.L[l].hd;
+            if (!P.dalloc(P.sq[sidx].kc[l], n, P.sbytes, err) || !P.dalloc(P.sq[sidx].vc[l], n, P.sbytes, err)) return false;
+        }
     const size_t C = static_cast<size_t>(chunk);
     if (!P.dalloc(P.x, C * kHidden, P.sbytes, err) || !P.dalloc(P.xn, C * kHidden, P.sbytes, err) || !P.dalloc(P.o, C * kHidden, P.sbytes, err) ||
         !P.dalloc(P.q, C * kHeads * kHeadFull, P.sbytes, err) || !P.dalloc(P.att, C * kHeads * kHeadFull, P.sbytes, err) ||
+        !P.dalloc(P.kt, C * kKvHeads * kHeadFull, P.sbytes, err) || !P.dalloc(P.vt, C * kKvHeads * kHeadFull, P.sbytes, err) ||
         !P.dalloc(P.g, C * kFF, P.sbytes, err) || !P.dalloc(P.u, C * kFF, P.sbytes, err) || !P.dalloc(P.ple_all, C * kPleRow, P.sbytes, err) ||
-        !P.dalloc(P.ple_tmp, C * kPleRow, P.sbytes, err) || !P.dalloc(P.pg, C * kPle, P.sbytes, err) ||
+        !P.dalloc(P.ple_tmp, C * kPleRow, P.sbytes, err) || !P.dalloc(P.pg, C * kPle, P.sbytes, err) || !P.dalloc(P.lt, C * kMaxLoraRank, P.sbytes, err) ||
+        !P.dalloc(P.lastx, static_cast<size_t>(kMaxSeqs) * kHidden, P.sbytes, err) ||
         !P.dalloc(P.logits, static_cast<size_t>(Impl::kLogitRows) * kVocab, P.sbytes, err) || !P.dalloc(P.ple_tok_d, C * kPleRow, P.sbytes, err) ||
         !P.dalloc(P.ids_d, C, P.sbytes, err) || !P.dalloc(P.pos_d, C, P.sbytes, err) || !P.dalloc(P.amax_d, static_cast<size_t>(Impl::kLogitRows), P.sbytes, err) ||
-        !P.halloc(P.ple_tok_h, C * kPleRow, err) || !P.halloc(P.logits_h, static_cast<size_t>(kVocab), err))
+        !P.halloc(P.ple_tok_h, C * kPleRow, err) || !P.halloc(P.logits_h, static_cast<size_t>(n_seq) * kVocab, err))
         return false;
     return true;
 }
 
-void Model::reset() {
-    if (p_) p_->len = 0;
+bool Model::reset(int seq, const std::string& lora, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    if (!P.seq_ok(seq, err)) return false;
+    int a = -1;
+    if (!lora.empty() && lora != "none") {
+        for (size_t i = 0; i < P.ainfo.size(); ++i)
+            if (P.ainfo[i].name == lora) a = static_cast<int>(i);
+        if (a < 0) {
+            err = "沒有名為 " + lora + " 的 LoRA";
+            return false;
+        }
+    }
+    P.sq[seq].len = 0;
+    P.sq[seq].lora = a;
+    return true;
 }
 
-bool Model::truncate(int n, std::string& err) {
-    if (!p_ || n < 0 || n > p_->len) {
+bool Model::truncate(int seq, int n, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    if (!P.seq_ok(seq, err)) return false;
+    Impl::Seq& q = P.sq[seq];
+    if (n < 0 || n > q.len) {
         err = "截斷長度超出目前序列";
         return false;
     }
-    p_->len = n;
+    // 下一個位置 n 要看 [n-window+1, n-1]；環狀緩衝現在存的是 [len-ring, len-1]
+    const int need_lo = std::max(0, n - kWindow + 1);
+    if (n > 0 && q.len - P.c.ring > need_lo) {
+        err = "滑動層環狀快取已覆蓋位置 " + std::to_string(need_lo) + "，最多回退 " + std::to_string(P.c.ring - kWindow + 1) + " 個 token；請 RESET 重算";
+        return false;
+    }
+    q.len = n;
     return true;
 }
 
-int Model::length() const { return p_ ? p_->len : 0; }
+int Model::length(int seq) const { return p_ && seq >= 0 && seq < p_->c.n_seq ? p_->sq[seq].len : 0; }
 const Config& Model::cfg() const { return p_->c; }
+const std::vector<LoraInfo>& Model::loras() const { return p_->ainfo; }
 size_t Model::gpu_weight_bytes() const { return p_ ? p_->wbytes : 0; }
 size_t Model::gpu_state_bytes() const { return p_ ? p_->sbytes : 0; }
+size_t Model::gpu_lora_bytes() const { return p_ ? p_->lbytes : 0; }
 
 namespace {
 bool write_bin(const std::string& path, const void* data, size_t bytes, std::string& err) {
@@ -496,27 +791,16 @@ bool write_bin(const std::string& path, const void* data, size_t bytes, std::str
 }
 }  // namespace
 
-bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
+bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
     if (!p_) {
         err = "模型未載入";
         return false;
     }
     Impl& P = *p_;
     const Config& c = P.c;
+    if (!P.seq_ok(seq, err) || !P.check_ids(ids, seq, err)) return false;
+    Impl::Seq& sq = P.sq[seq];
     const int n = static_cast<int>(ids.size());
-    if (n == 0) {
-        err = "空的 token 清單";
-        return false;
-    }
-    for (int id : ids)
-        if (id < 0 || id >= kVocab) {
-            err = "token id 超出詞表";
-            return false;
-        }
-    if (P.len + n > c.max_seq) {
-        err = "序列長度 " + std::to_string(P.len + n) + " 超過 ctx " + std::to_string(c.max_seq);
-        return false;
-    }
     const bool want = !dump.empty();
     std::vector<float> hid;
     std::vector<int> amax;
@@ -528,33 +812,91 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     int lastM = 0;
     for (int c0 = 0; c0 < n; c0 += c.chunk) {
         const int M = std::min(c.chunk, n - c0);
-        if (!P.chunk_forward(ids.data() + c0, M, P.len + c0, want, hid.data(), c0, n, amax.data(), err)) return false;
+        const std::vector<Impl::Piece> pcs{{seq, 0, M, sq.len + c0}};
+        if (!P.forward(ids.data() + c0, pcs, M, want, hid.data(), c0, n, amax.data(), err)) return false;
         lastM = M;
     }
     k::gemm_bf16w(P.xn + static_cast<size_t>(lastM - 1) * kHidden, P.tok.d, P.logits, 1, kVocab, kHidden, P.s);
     k::softcap(P.logits, kVocab, c.softcap, P.s);
     cudaMemcpyAsync(P.logits_h, P.logits, static_cast<size_t>(kVocab) * 4, cudaMemcpyDeviceToHost, P.s);
     if (!P.cuda_ok(cudaStreamSynchronize(P.s), "forward", err)) return false;
-    P.len += n;
+    sq.len += n;
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    out.length = P.len;
-
-    const float* lg = P.logits_h;
-    double mx = -INFINITY;
-    for (int i = 0; i < kVocab; ++i) mx = std::max(mx, static_cast<double>(lg[i]));
-    double se = 0;
-    for (int i = 0; i < kVocab; ++i) se += std::exp(static_cast<double>(lg[i]) - mx);
-    out.lse = static_cast<float>(mx + std::log(se));
-    const int K = std::max(1, std::min(topk, kVocab));
-    std::vector<int> idx(kVocab);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    out.top.clear();
-    for (int i = 0; i < K; ++i) out.top.emplace_back(idx[i], lg[idx[i]]);
-
+    out.seq = seq;
+    out.length = sq.len;
+    Impl::fill_step(P.logits_h, topk, out);
     if (want && (!write_bin(dump + ".hidden.f32", hid.data(), hid.size() * 4, err) || !write_bin(dump + ".argmax.i32", amax.data(), amax.size() * 4, err) ||
-                 !write_bin(dump + ".logits.f32", lg, static_cast<size_t>(kVocab) * 4, err)))
+                 !write_bin(dump + ".logits.f32", P.logits_h, static_cast<size_t>(kVocab) * 4, err)))
         return false;
+    return true;
+}
+
+bool Model::batch(const std::vector<std::pair<int, std::vector<int>>>& segs, int topk, std::vector<Step>& out, std::string& err) {
+    if (!p_) {
+        err = "模型未載入";
+        return false;
+    }
+    Impl& P = *p_;
+    const Config& c = P.c;
+    if (segs.empty()) {
+        err = "BATCH 沒有任何段";
+        return false;
+    }
+    bool used[kMaxSeqs] = {};
+    size_t left = 0;
+    for (const auto& sg : segs) {
+        if (!P.seq_ok(sg.first, err) || !P.check_ids(sg.second, sg.first, err)) return false;
+        if (used[sg.first]) {
+            err = "序列 " + std::to_string(sg.first) + " 在同一個 BATCH 出現兩次";
+            return false;
+        }
+        used[sg.first] = true;
+        left += sg.second.size();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<size_t> done(segs.size(), 0);
+    std::vector<int> rows;
+    rows.reserve(static_cast<size_t>(c.chunk));
+    while (left > 0) {
+        std::vector<Impl::Piece> pcs;
+        std::vector<std::pair<int, int>> fin;  // (段, 該段最後一列在本次前向的列號)
+        rows.clear();
+        int M = 0;
+        for (size_t i = 0; i < segs.size() && M < c.chunk; ++i) {
+            const std::vector<int>& ids = segs[i].second;
+            const int take = static_cast<int>(std::min(ids.size() - done[i], static_cast<size_t>(c.chunk - M)));
+            if (take <= 0) continue;
+            pcs.push_back({segs[i].first, M, take, P.sq[segs[i].first].len + static_cast<int>(done[i])});
+            rows.insert(rows.end(), ids.begin() + static_cast<long>(done[i]), ids.begin() + static_cast<long>(done[i]) + take);
+            done[i] += static_cast<size_t>(take);
+            M += take;
+            left -= static_cast<size_t>(take);
+            if (done[i] == ids.size()) fin.emplace_back(static_cast<int>(i), M - 1);
+        }
+        if (!P.forward(rows.data(), pcs, M, false, nullptr, 0, 0, nullptr, err)) return false;
+        if (fin.empty()) continue;
+        // 本次結束的段：把最後一列收成連續的 F 列，一次算 logits
+        const int F = static_cast<int>(fin.size());
+        for (int j = 0; j < F; ++j)
+            cudaMemcpyAsync(P.lastx + static_cast<size_t>(j) * kHidden, P.xn + static_cast<size_t>(fin[j].second) * kHidden, kHidden * 4, cudaMemcpyDeviceToDevice,
+                            P.s);
+        k::gemm_bf16w(P.lastx, P.tok.d, P.logits, F, kVocab, kHidden, P.s);
+        k::softcap(P.logits, static_cast<size_t>(F) * kVocab, c.softcap, P.s);
+        for (int j = 0; j < F; ++j)
+            cudaMemcpyAsync(P.logits_h + static_cast<size_t>(fin[j].first) * kVocab, P.logits + static_cast<size_t>(j) * kVocab, static_cast<size_t>(kVocab) * 4,
+                            cudaMemcpyDeviceToHost, P.s);
+    }
+    if (!P.cuda_ok(cudaStreamSynchronize(P.s), "forward", err)) return false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    out.assign(segs.size(), Step{});
+    for (size_t i = 0; i < segs.size(); ++i) {
+        Impl::Seq& sq = P.sq[segs[i].first];
+        sq.len += static_cast<int>(segs[i].second.size());
+        out[i].seq = segs[i].first;
+        out[i].length = sq.len;
+        out[i].ms = ms;
+        Impl::fill_step(P.logits_h + i * static_cast<size_t>(kVocab), topk, out[i]);
+    }
     return true;
 }
 

@@ -38,10 +38,18 @@ void softcap(float* x, size_t n, float cap, cudaStream_t s);
 
 // 因果注意力（scale 1.0，GQA）。q、out 為 [M][heads][hd]；kc、vc 為 [pos][kv_heads][hd]，已含 0..pos0+M-1。
 // 第 m 列的位置 pos0+m，看得到 [lo, pos0+m]，window>0 時 lo = max(0, pos0+m-window+1)。hd 支援 256、512。
+// ring>0 時快取是環狀緩衝，位置 p 存在第 p % ring 列（需 ring ≥ window + M）。
 void attention(const float* q, const float* kc, const float* vc, float* out, int M, int pos0, int heads, int kv_heads, int hd, int window,
-               cudaStream_t s);
+               int ring, cudaStream_t s);
 
 // 每列的 argmax（同值取較小的 id）
 void argmax_rows(const float* x, int rows, int n, int* out, cudaStream_t s);
+
+// LoRA 的兩段低秩乘法（權重 FP32）：T[m,j] = Σ_i X[m,i]·A[j,i]（A 為 [r][in]）；Y[m,o] += scale·Σ_j T[m,j]·B[o,j]（B 為 [out][r]）
+void lora_down(const float* X, const float* A, float* T, int M, int in, int r, cudaStream_t s);
+void lora_up(const float* T, const float* B, float* Y, int M, int out, int r, float scale, cudaStream_t s);
+
+// dst 的第 slot(pos0+m) 列 = src 的第 m 列；ring>0 時 slot(p) = p % ring，否則 slot(p) = p
+void scatter_rows(const float* src, float* dst, int M, int width, int pos0, int ring, cudaStream_t s);
 
 }  // namespace strata::gemma4::k

@@ -190,7 +190,7 @@ __global__ void softcap_kernel(float* __restrict__ x, size_t n, float cap) {
 // 一個 block 算一個 (head, 查詢列)。4 個 warp 輪流分擔鍵，各自做 online softmax，最後合併。
 template <int HD>
 __global__ void __launch_bounds__(128) attn_kernel(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
-                                                   float* __restrict__ out, int pos0, int heads, int kv_heads, int window) {
+                                                   float* __restrict__ out, int pos0, int heads, int kv_heads, int window, int ring) {
     constexpr int E = HD / 32, NW = 4;
     const int h = blockIdx.x, m = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -207,7 +207,8 @@ __global__ void __launch_bounds__(128) attn_kernel(const float* __restrict__ q, 
     float mx = -INFINITY, l = 0.f;
     const size_t kstride = static_cast<size_t>(kv_heads) * HD;
     for (int j = lo + warp; j <= p; j += NW) {
-        const float* kr = kc + j * kstride + static_cast<size_t>(kvh) * HD;
+        const size_t slot = ring > 0 ? static_cast<size_t>(j % ring) : static_cast<size_t>(j);
+        const float* kr = kc + slot * kstride + static_cast<size_t>(kvh) * HD;
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < E; ++e) s = fmaf(qv[e], kr[lane + 32 * e], s);
@@ -216,7 +217,7 @@ __global__ void __launch_bounds__(128) attn_kernel(const float* __restrict__ q, 
         const float corr = expf(mx - mn);
         const float pe = expf(s - mn);
         l = l * corr + pe;
-        const float* vr = vc + j * kstride + static_cast<size_t>(kvh) * HD;
+        const float* vr = vc + slot * kstride + static_cast<size_t>(kvh) * HD;
 #pragma unroll
         for (int e = 0; e < E; ++e) acc[e] = fmaf(pe, vr[lane + 32 * e], acc[e] * corr);
         mx = mn;
@@ -275,6 +276,35 @@ __global__ void argmax_kernel(const float* __restrict__ x, int n, int* __restric
         __syncthreads();
     }
     if (threadIdx.x == 0) out[blockIdx.x] = si[0];
+}
+
+// 一個 block 算一個 (m, j)
+__global__ void lora_down_kernel(const float* __restrict__ X, const float* __restrict__ A, float* __restrict__ T, int in, int r) {
+    const int m = blockIdx.x, j = blockIdx.y;
+    const float* x = X + static_cast<size_t>(m) * in;
+    const float* a = A + static_cast<size_t>(j) * in;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < in; i += blockDim.x) acc = fmaf(x[i], a[i], acc);
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) T[static_cast<size_t>(m) * r + j] = acc;
+}
+
+__global__ void lora_up_kernel(const float* __restrict__ T, const float* __restrict__ B, float* __restrict__ Y, int M, int out, int r, float scale) {
+    const size_t total = static_cast<size_t>(M) * out;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t m = i / out, o = i % out;
+        const float* t = T + m * r;
+        const float* b = B + o * r;
+        float acc = 0.f;
+        for (int j = 0; j < r; ++j) acc = fmaf(t[j], b[j], acc);
+        Y[i] += acc * scale;
+    }
+}
+
+__global__ void scatter_kernel(const float* __restrict__ src, float* __restrict__ dst, int width, int pos0, int ring) {
+    const int m = blockIdx.x, p = pos0 + m;
+    const size_t slot = ring > 0 ? static_cast<size_t>(p % ring) : static_cast<size_t>(p);
+    for (int d = threadIdx.x; d < width; d += blockDim.x) dst[slot * width + d] = src[static_cast<size_t>(m) * width + d];
 }
 
 int grid_for(size_t n) {
@@ -338,15 +368,28 @@ void softcap(float* x, size_t n, float cap, cudaStream_t s) {
 }
 
 void attention(const float* q, const float* kc, const float* vc, float* out, int M, int pos0, int heads, int kv_heads, int hd, int window,
-               cudaStream_t s) {
+               int ring, cudaStream_t s) {
     if (M <= 0) return;
     const dim3 grid(heads, M);
-    if (hd == 256) attn_kernel<256><<<grid, 128, 0, s>>>(q, kc, vc, out, pos0, heads, kv_heads, window);
-    else attn_kernel<512><<<grid, 128, 0, s>>>(q, kc, vc, out, pos0, heads, kv_heads, window);
+    if (hd == 256) attn_kernel<256><<<grid, 128, 0, s>>>(q, kc, vc, out, pos0, heads, kv_heads, window, ring);
+    else attn_kernel<512><<<grid, 128, 0, s>>>(q, kc, vc, out, pos0, heads, kv_heads, window, ring);
 }
 
 void argmax_rows(const float* x, int rows, int n, int* out, cudaStream_t s) {
     if (rows > 0) argmax_kernel<<<rows, 256, 0, s>>>(x, n, out);
+}
+
+void lora_down(const float* X, const float* A, float* T, int M, int in, int r, cudaStream_t s) {
+    if (M > 0 && r > 0) lora_down_kernel<<<dim3(M, r), 256, 0, s>>>(X, A, T, in, r);
+}
+
+void lora_up(const float* T, const float* B, float* Y, int M, int out, int r, float scale, cudaStream_t s) {
+    const size_t total = static_cast<size_t>(M) * out;
+    if (total && r > 0) lora_up_kernel<<<grid_for(total), 256, 0, s>>>(T, B, Y, M, out, r, scale);
+}
+
+void scatter_rows(const float* src, float* dst, int M, int width, int pos0, int ring, cudaStream_t s) {
+    if (M > 0) scatter_kernel<<<M, 256, 0, s>>>(src, dst, width, pos0, ring);
 }
 
 }  // namespace strata::gemma4::k

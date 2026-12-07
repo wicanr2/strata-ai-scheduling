@@ -117,17 +117,86 @@ float f16_to_f32(uint16_t h) {
 
 float gelu_erf(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f)); }
 
+// ---------------------------------------------------------------- CQ
+
+namespace {
+
+// 第 k 個索引：LSB 先的位元流，佔位元 [k*bits, (k+1)*bits)
+inline int cq_index(const uint8_t* row, int64_t k, int bits, int64_t row_bytes) {
+    switch (bits) {
+        case 1: return (row[k >> 3] >> (k & 7)) & 1;
+        case 2: return (row[k >> 2] >> ((k & 3) * 2)) & 3;
+        case 4: return (row[k >> 1] >> ((k & 1) * 4)) & 15;
+        default: {
+            const int64_t bit = k * bits, b = bit >> 3;
+            unsigned v = row[b];
+            if (b + 1 < row_bytes) v |= static_cast<unsigned>(row[b + 1]) << 8;
+            return static_cast<int>((v >> (bit & 7)) & ((1u << bits) - 1));
+        }
+    }
+}
+
+}  // namespace
+
+void hadamard_groups(float* x, int n, int group) {
+    const float s = static_cast<float>(1.0 / std::sqrt(static_cast<double>(group)));
+    for (int g0 = 0; g0 < n; g0 += group) {
+        float* z = x + g0;
+        for (int h = 1; h < group; h *= 2)
+            for (int i = 0; i < group; i += 2 * h)
+                for (int j = i; j < i + h; ++j) {
+                    const float a = z[j], b = z[j + h];
+                    z[j] = a + b;
+                    z[j + h] = a - b;
+                }
+        for (int j = 0; j < group; ++j) z[j] *= s;
+    }
+}
+
+WRef cq_rows(const WRef& W, int64_t row0) {
+    WRef r = W;
+    r.p = static_cast<const uint8_t*>(W.p) + row0 * W.ld;
+    const int64_t groups_per_row = W.ld * 8 / W.bits / W.group;
+    r.norms = W.norms + row0 * groups_per_row;
+    return r;
+}
+
+void cq_dequant_row(const WRef& W, int64_t row, int K, float* out) {
+    const int G = W.group, Kp = (K + G - 1) / G * G;
+    const uint8_t* r = static_cast<const uint8_t*>(W.p) + row * W.ld;
+    const uint16_t* nr = W.norms + row * (Kp / G);
+    thread_local std::vector<float> tmp;
+    tmp.resize(static_cast<size_t>(Kp));
+    for (int g = 0; g < Kp / G; ++g) {
+        const float s = f16_to_f32(nr[g]);
+        for (int t = 0; t < G; ++t) tmp[static_cast<size_t>(g) * G + t] = W.codebook[cq_index(r, static_cast<int64_t>(g) * G + t, W.bits, W.ld)] * s;
+    }
+    hadamard_groups(tmp.data(), Kp, G);
+    std::memcpy(out, tmp.data(), sizeof(float) * static_cast<size_t>(K));
+}
+
 // ---------------------------------------------------------------- GEMM
 
 namespace {
 
 constexpr int kNR = 16, kMR = 6, kKC = 512;
 
-// panel[k * 16 + j] = W(n0 + j, k)，j ≥ nc 補 0
+// panel[k * 16 + j] = W(n0 + j, k)，j ≥ nc 補 0。CQ 時是旋轉域的權重 codebook[idx] · norm（K 已補到 group 的倍數）。
 void pack_panel(const WRef& W, int n0, int nc, int K, float* panel) {
     if (nc < kNR) std::memset(panel, 0, sizeof(float) * static_cast<size_t>(K) * kNR);
     for (int j = 0; j < nc; ++j) {
-        if (W.type == WType::BF16) {
+        if (W.type == WType::CQ) {
+            const uint8_t* row = static_cast<const uint8_t*>(W.p) + static_cast<size_t>(n0 + j) * W.ld;
+            const int G = W.group;
+            const uint16_t* nr = W.norms + static_cast<size_t>(n0 + j) * (K / G);
+            for (int g = 0; g < K / G; ++g) {
+                const float s = f16_to_f32(nr[g]);
+                for (int t = 0; t < G; ++t) {
+                    const int k = g * G + t;
+                    panel[static_cast<size_t>(k) * kNR + j] = W.codebook[cq_index(row, k, W.bits, W.ld)] * s;
+                }
+            }
+        } else if (W.type == WType::BF16) {
             const uint16_t* row = static_cast<const uint16_t*>(W.p) + static_cast<size_t>(n0 + j) * W.ld;
             for (int k = 0; k < K; ++k) panel[static_cast<size_t>(k) * kNR + j] = bf16_to_f32(row[k]);
         } else if (W.type == WType::F16) {
@@ -195,6 +264,8 @@ void micro_dispatch(bool avx, int mr, const float* A, int64_t lda, const float* 
     }
 }
 
+void gemm_core(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc);
+
 }  // namespace
 
 void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc, bool add) {
@@ -208,6 +279,26 @@ void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, co
         });
         return;
     }
+    if (W.type == WType::CQ) {
+        const int G = W.group, Kp = (K + G - 1) / G * G;
+        std::vector<float> rot(static_cast<size_t>(M) * Kp);
+        pool.parallel_for((M + 7) / 8, [&](int blk, int) {
+            for (int r = blk * 8; r < std::min(M, blk * 8 + 8); ++r) {
+                float* d = rot.data() + static_cast<size_t>(r) * Kp;
+                std::memcpy(d, A + static_cast<size_t>(r) * lda, sizeof(float) * static_cast<size_t>(K));
+                std::fill(d + K, d + Kp, 0.0f);
+                hadamard_groups(d, Kp, G);
+            }
+        });
+        gemm_core(pool, M, N, Kp, rot.data(), Kp, W, bias, C, ldc);
+        return;
+    }
+    gemm_core(pool, M, N, K, A, lda, W, bias, C, ldc);
+}
+
+namespace {
+
+void gemm_core(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc) {
     const bool avx = has_avx2_fma();
     const int np = (N + kNR - 1) / kNR;
     pool.parallel_for(np, [&](int pi, int) {
@@ -238,6 +329,8 @@ void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, co
     });
 }
 
+}  // namespace
+
 // ---------------------------------------------------------------- LayerNorm、RoPE
 
 void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const float* b, float* y, int rows, int D, float eps) {
@@ -257,14 +350,14 @@ void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const flo
 }
 
 // 頻率與角度照 transformers 的 float32 算法：inv_freq = 1 / θ^(2i/D)，angle = pos · inv_freq
-void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta) {
+void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0) {
     const int half = D / 2;
     std::vector<float> inv(half);
     for (int i = 0; i < half; ++i) inv[i] = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(D));
     pool.parallel_for((L + 15) / 16, [&](int blk, int) {
         for (int p = blk * 16; p < std::min(L, blk * 16 + 16); ++p) {
             for (int i = 0; i < half; ++i) {
-                const float ang = static_cast<float>(p) * inv[i];
+                const float ang = static_cast<float>(pos0 + p) * inv[i];
                 const float c = std::cos(ang), s = std::sin(ang);
                 for (int h = 0; h < H; ++h) {
                     float* r = x + static_cast<size_t>(p) * ld + static_cast<size_t>(h) * D;
@@ -362,6 +455,36 @@ void attention_bidir(ThreadPool& pool, const float* q, const float* k, const flo
             const float inv = static_cast<float>(1.0 / sum);
             for (int j = lo; j <= hi; ++j)
                 if (sc[j] != 0.0f) axpy(avx, sc[j] * inv, v + static_cast<size_t>(j) * ld_kv + static_cast<size_t>(h) * D, oi, D);
+        }
+    });
+}
+
+void attention_causal(ThreadPool& pool, const float* q, int64_t ld_q, const float* k, int64_t ld_k, const float* v, int64_t ld_v, float* out,
+                      int64_t ld_out, int Tq, int p0, int Hq, int Hkv, int Dqk, int Dv, int window, float scale) {
+    constexpr int QB = 8;
+    const bool avx = has_avx2_fma();
+    const int group = Hq / Hkv, nqb = (Tq + QB - 1) / QB;
+    pool.parallel_for(Hq * nqb, [&](int task, int) {
+        const int h = task / nqb, qb = task % nqb, hk = h / group;
+        thread_local std::vector<float> sc;
+        sc.resize(static_cast<size_t>(p0 + Tq));
+        for (int i = qb * QB; i < std::min(Tq, qb * QB + QB); ++i) {
+            const int pos = p0 + i, lo = window > 0 ? std::max(0, pos - window + 1) : 0;
+            const float* qi = q + static_cast<size_t>(i) * ld_q + static_cast<size_t>(h) * Dqk;
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int j = lo; j <= pos; ++j) {
+                sc[j] = dot(avx, qi, k + static_cast<size_t>(j) * ld_k + static_cast<size_t>(hk) * Dqk, Dqk) * scale;
+                mx = std::max(mx, sc[j]);
+            }
+            double sum = 0;
+            for (int j = lo; j <= pos; ++j) {
+                sc[j] = std::exp(sc[j] - mx);
+                sum += sc[j];
+            }
+            const float inv = static_cast<float>(1.0 / sum);
+            float* oi = out + static_cast<size_t>(i) * ld_out + static_cast<size_t>(h) * Dv;
+            std::fill(oi, oi + Dv, 0.0f);
+            for (int j = lo; j <= pos; ++j) axpy(avx, sc[j] * inv, v + static_cast<size_t>(j) * ld_v + static_cast<size_t>(hk) * Dv, oi, Dv);
         }
     });
 }

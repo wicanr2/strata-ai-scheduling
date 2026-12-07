@@ -1000,6 +1000,12 @@ if(STRATA_BUILD_LAYA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/laya/CMakeLists
   add_subdirectory(src/laya laya)
 endif()
 
+# ---- strata-needle：Needle 3 工具呼叫模型（System 1，CPU）。預設關閉；也可獨立建置：`cmake -S engine/src/needle -B build-needle` ----
+option(STRATA_BUILD_NEEDLE "Build strata-needle: Needle 3 tool-call model engine (CPU)" OFF)
+if(STRATA_BUILD_NEEDLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/needle/CMakeLists.txt")
+  add_subdirectory(src/needle needle)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)

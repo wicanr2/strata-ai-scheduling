@@ -1,22 +1,28 @@
 """Needle 3 的工具呼叫伺服器：strata-needle 對外的 HTTP 入口。
 
 解碼由這裡逐步驅動：分詞、組 prompt、每步送一個 token 給引擎、取 top-1、遇到停止 token 結束、解析工具呼叫。
+文法限制解碼（needle_kind.ToolGrammar）在 <tool_call> 與 </tool_call> 之間限制工具名與參數鍵：要篩選的那一步向引擎取
+top-K（grammar_top，預設 64），選第一個合法 token。top-K 依 logit 排序，所以只要裡面有合法 token，結果就與全詞表遮罩相同；
+top-K 裡沒有合法 token 時，TRUNC 退回一個位置、重餵同一個 token 取整個詞表，再選第一個合法者，整個詞表都不合法才不限制。
 連續請求的工具清單相同時，prompt 前綴相同，引擎以 TRUNC 截回共同前綴，只餵新的部分。
 
 端點：
     GET  /health         {"status": "ok", "engine": INFO 行的欄位}
     GET  /v1/models      OpenAI 式模型清單
     POST /v1/tool_call   {"tools": [...] 或 JSON 字串, "query": "...", "system": 可省, "max_new_tokens": 可省（256）,
-                          "return_ids": 可省, "no_cache": 可省（true 時不重用前綴）, "confidence": 可省（預設 true）}
-                         回 {"model", "text", "calls", "stop", "confidence", "confidence_logit", "call_probability", "usage", "timing"}；
+                          "return_ids": 可省, "no_cache": 可省（true 時不重用前綴）, "confidence": 可省（預設 true）,
+                          "grammar": 可省（預設 true）, "grammar_top": 可省（預設 64，1..詞表大小）}
+                         回 {"model", "text", "calls", "stop", "confidence", "confidence_logit", "call_probability", "grammar", "usage", "timing"}；
+                         grammar 為 {"enabled", "constrained_steps", "changed_steps", "refetches"}：篩選過的步數、選到的不是第一名的步數、
+                         top-K 沒有合法 token 而重取整個詞表的次數；
                          calls 解析失敗為 null；引擎沒有信心頭或請求關閉時 confidence 為 null。
                          confidence 只來自信心頭。call_probability 是 <tool_call> 到 </tool_call>（含兩端標記）每個 token
-                         貪婪機率的乘積；3.2.0 取信心頭與「呼叫的解碼機率」較小者，其解碼機率的定義未公開，這裡不合併。
+                         實際選中 token 的機率（未遮罩的分布）乘積；3.2.0 取信心頭與「呼叫的解碼機率」較小者，其解碼機率的定義未公開，這裡不合併。
                          return_ids 時另回每個生成 token 的 log 機率 gen_logprobs
 
 用法：
     python -m serve.needle_server --engine <strata-needle> --model <needle3.cact> [--threads 4] [--host 127.0.0.1] [--port 8097]
-只用標準函式庫。尚未實作：文法限制解碼、grounding gate（3.2.0 閉源引擎的行為）。
+只用標準函式庫。尚未實作：grounding gate、工具名正規化（3.2.0 閉源引擎的行為）。
 """
 from __future__ import annotations
 
@@ -50,6 +56,7 @@ class NeedleService:
         self.stops = {self.tok.eos_id: "eos", self.im_end: "im_end"}
         self.tc_start = self.tok.token_id(needle_kind.TOOL_CALL_START)
         self.tc_end = self.tok.token_id(needle_kind.TOOL_CALL_END)
+        self.tok_bytes = needle_kind.token_byte_table(self.tok)
         self.name = name or pathlib.Path(model).stem
         self.load_s = time.monotonic() - t0
         self.engine = Engine([engine_exe, "--serve", "--model", model, "--threads", str(threads)])
@@ -57,19 +64,59 @@ class NeedleService:
             raise RuntimeError(f"engine arch {self.engine.info.get('arch')!r}, expected {needle_kind.ARCH}")
         self.cur: list[int] = []  # 引擎目前持有的序列
         self.has_conf = self.engine.info.get("confidence") == "1"
+        self.vocab = int(self.engine.info.get("vocab", len(self.tok)))
 
-    def _feed(self, ids):
-        n, top, ms, lse = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids)))
+    def _feed_top(self, ids, top: int = 1):
+        n, tops, ms, lse = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids, top)))
         self.cur += ids
         if n != len(self.cur):
             msg = f"engine length {n} != server length {len(self.cur)}"
             self.cur = []
             self.engine.request("RESET")
             raise RuntimeError(msg)
-        return top[0][0], ms, (top[0][1] - lse if lse is not None else None)
+        return tops, ms, lse
+
+    def _feed(self, ids):
+        tops, ms, lse = self._feed_top(ids)
+        return tops[0][0], ms, (tops[0][1] - lse if lse is not None else None)
+
+    def _trunc(self, keep: int):
+        reply = self.engine.request(f"TRUNC {keep}")
+        if reply != f"OK {keep}":
+            self.cur = []
+            self.engine.request("RESET")
+            raise RuntimeError(f"engine: {reply}")
+        self.cur = self.cur[:keep]
+
+    def _step(self, ids, grammar, gtop: int, gs: dict):
+        """餵 ids，回 (下一個 token, 其 log 機率, 毫秒)。grammar 要篩選時取 top-gtop 選第一個合法者，見模組說明。"""
+        if grammar is None or not grammar.constrained():
+            nxt, ms, lp = self._feed(ids)
+            return nxt, lp, ms
+        tops, ms, lse = self._feed_top(ids, gtop)
+        choice = grammar.pick(tops)
+        if choice is None and len(tops) < self.vocab:
+            gs["refetches"] += 1
+            self._trunc(len(self.cur) - 1)
+            tops, ms2, lse = self._feed_top([ids[-1]], self.vocab)
+            ms += ms2
+            choice = grammar.pick(tops)
+        if choice is None:  # 整個詞表都沒有合法 token：不限制
+            choice = tops[0]
+        gs["constrained_steps"] += 1
+        gs["changed_steps"] += choice[0] != tops[0][0]
+        return choice[0], (choice[1] - lse if lse is not None else None), ms
 
     def tool_call(self, body: dict) -> dict:
         tools, query, system, max_new = needle_kind.check_body(body)
+        use_grammar = body.get("grammar", True)
+        gtop = body.get("grammar_top", 64)
+        if not isinstance(use_grammar, bool):
+            raise needle_kind.BadRequest("\"grammar\" must be a boolean")
+        if not isinstance(gtop, int) or isinstance(gtop, bool) or not 1 <= gtop <= self.vocab:
+            raise needle_kind.BadRequest(f"\"grammar_top\" must be an integer in 1..{self.vocab}")
+        grammar = needle_kind.ToolGrammar(tools, self.tok_bytes, self.tc_start, self.tc_end) if use_grammar else None
+        gs = {"enabled": bool(grammar and grammar.enabled), "constrained_steps": 0, "changed_steps": 0, "refetches": 0}
         t_all = time.perf_counter()
         prompt_ids = [self.tok.bos_id] + self.tok.encode(needle_kind.render_prompt(tools, query, system))
         tok_ms = (time.perf_counter() - t_all) * 1000
@@ -78,12 +125,7 @@ class NeedleService:
         t1 = time.perf_counter()
         keep = 0 if body.get("no_cache") else min(needle_kind.lcp(self.cur, prompt_ids), len(prompt_ids) - 1)
         if keep != len(self.cur):
-            reply = self.engine.request(f"TRUNC {keep}")
-            if reply != f"OK {keep}":
-                self.cur = []
-                self.engine.request("RESET")
-                raise RuntimeError(f"engine: {reply}")
-            self.cur = self.cur[:keep]
+            self._trunc(keep)
         nxt, prefill_ms, lp = self._feed(prompt_ids[keep:])
         gen, lps, decode_ms, stop = [], [], 0.0, "max_new"
         while True:
@@ -94,7 +136,9 @@ class NeedleService:
                 break
             if len(gen) >= max_new:
                 break
-            nxt, ms, lp = self._feed([nxt])
+            if grammar is not None:
+                grammar.update(nxt)
+            nxt, lp, ms = self._step([nxt], grammar, gtop, gs)
             decode_ms += ms
         conf = conf_logit = None
         conf_ms = 0.0
@@ -114,7 +158,7 @@ class NeedleService:
                 call_lp = sum(lps[s:e + 1])
         out = {"model": self.name, "text": text, "calls": needle_kind.parse_calls(text), "stop": stop,
                "confidence": None if conf is None else round(conf, 6), "confidence_logit": None if conf_logit is None else round(conf_logit, 6),
-               "call_probability": None if call_lp is None else round(math.exp(call_lp), 6),
+               "call_probability": None if call_lp is None else round(math.exp(call_lp), 6), "grammar": gs,
                "usage": {"input_tokens": len(prompt_ids), "output_tokens": len(gen), "reused_prefix_tokens": keep},
                "timing": {"tokenize_ms": round(tok_ms, 3), "engine_prefill_ms": round(prefill_ms, 3),
                           "engine_decode_ms": round(decode_ms, 3), "engine_confidence_ms": round(conf_ms, 3),

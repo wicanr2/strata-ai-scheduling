@@ -290,7 +290,7 @@ bool Model::score(const std::vector<int>& ids, const std::vector<int>& markers, 
             for (int r = blk * 16; r < std::min(L, blk * 16 + 16); ++r) {
                 const float* u = up.data() + static_cast<size_t>(r) * 2 * c.inter;
                 float* gr = g.data() + static_cast<size_t>(r) * c.inter;
-                for (int k = 0; k < c.inter; ++k) gr[k] = cpu::gelu_erf(u[k]) * u[c.inter + k];
+                cpu::gelu_mul(u, u + c.inter, gr, c.inter);
             }
         });
         cpu::gemm(pool, L, d, c.inter, g.data(), c.inter, e.wo2.w, nullptr, x.data(), d, true);

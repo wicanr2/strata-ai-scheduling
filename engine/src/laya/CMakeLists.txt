@@ -23,3 +23,7 @@ target_link_libraries(laya_core PUBLIC strata_cpu_dense)
 
 add_executable(strata-laya laya_main.cpp)
 target_link_libraries(strata-laya PRIVATE laya_core)
+
+# dense.cpp 的打包 GEMM 與分塊注意力的單元測試
+add_executable(strata-dense-test ${_laya_engine}/src/kernels/cpu/dense_fast_test.cpp)
+target_link_libraries(strata-dense-test PRIVATE strata_cpu_dense)

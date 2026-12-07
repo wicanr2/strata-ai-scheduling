@@ -3,7 +3,8 @@
 // 用法：
 //   strata-laya --info MODEL.gguf --kv
 //   strata-laya --serve --model MODEL.gguf [--threads N] [--f32-weights]
-//   strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights]
+//   strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights] [--profile]
+//   --profile：bench 另印每次前向中 gemm、attention、layer_norm、rope 的平均耗時與其餘部分
 //   --f32-weights：矩陣載入時轉成 FP32 私有副本（INFO 的 weights=private-f32），不再與其他行程共用 mmap 頁
 //
 // 協定（每行一筆，與其他 Strata 引擎相同的行格式；Laya 不生成 token，改用 SCORE）：
@@ -15,6 +16,7 @@
 //   其他  QUIT
 // 序列組成（[CLS] 類型 question: 指令 [SEP] [MASK] 選項 … [SEP] 狀態 [SEP]）與溫度校準在伺服器端。
 #include "laya_model.hpp"
+#include "strata/kernels/cpu/dense.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -159,7 +161,7 @@ int serve(const std::string& path, int threads, bool f32) {
 }
 
 // 以合成輸入量前向時間：L 個 token、K 個選項，第一次為暖機不計
-int bench(const std::string& path, int threads, int len, int options, int iters, bool f32) {
+int bench(const std::string& path, int threads, int len, int options, int iters, bool f32, bool prof) {
     strata::laya::Model m;
     std::string err;
     if (!m.load(path, threads, err, f32)) {
@@ -178,7 +180,12 @@ int bench(const std::string& path, int threads, int len, int options, int iters,
         }
     }
     std::vector<double> t;
+    auto& P = strata::cpu::profile();
     for (int i = 0; i <= iters; ++i) {
+        if (i == 1 && prof) {
+            P = strata::cpu::Profile{};
+            P.on = true;
+        }
         strata::laya::Result r;
         if (!m.score(ids, markers, 0, r, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
@@ -188,6 +195,14 @@ int bench(const std::string& path, int threads, int len, int options, int iters,
     }
     std::sort(t.begin(), t.end());
     std::printf("len=%d options=%d threads=%d iters=%d median_ms=%.3f min_ms=%.3f max_ms=%.3f weights=%s\n", len, options, threads, iters, t[t.size() / 2], t.front(), t.back(), m.f32_weights() ? "private-f32" : ("mmap-" + m.weight_type()).c_str());
+    if (prof) {
+        double sum = 0;
+        for (double x : t) sum += x;
+        const double n = static_cast<double>(t.size()), mean = sum / n;
+        const double other = mean - (P.gemm + P.attention + P.norm + P.rope) / n;
+        std::printf("profile mean_ms=%.3f gemm=%.3f attention=%.3f norm=%.3f rope=%.3f other=%.3f gemm_calls=%.1f\n", mean, P.gemm / n, P.attention / n,
+                    P.norm / n, P.rope / n, other, static_cast<double>(P.gemm_calls) / n);
+    }
     return 0;
 }
 
@@ -195,7 +210,7 @@ int usage() {
     std::fprintf(stderr,
                  "strata-laya --info MODEL.gguf --kv\n"
                  "strata-laya --serve --model MODEL.gguf [--threads N] [--f32-weights]\n"
-                 "strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights]\n");
+                 "strata-laya --bench MODEL.gguf [--len L] [--options K] [--iters N] [--threads N] [--f32-weights] [--profile]\n");
     return 2;
 }
 
@@ -203,7 +218,7 @@ int usage() {
 
 int main(int argc, char** argv) {
     std::string info_path, model, bench_path;
-    bool serve_mode = false, f32 = false;
+    bool serve_mode = false, f32 = false, prof = false;
     long long threads = 8, len = 256, options = 3, iters = 20;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -218,6 +233,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv") {}
         else if (a == "--serve") serve_mode = true;
         else if (a == "--f32-weights") f32 = true;
+        else if (a == "--profile") prof = true;
         else if (a == "--model") model = val();
         else if (a == "--bench") bench_path = val();
         else if (a == "--threads") num(threads, 1, 256);
@@ -227,7 +243,7 @@ int main(int argc, char** argv) {
         else return usage();
     }
     if (!info_path.empty()) return info(info_path);
-    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(options), static_cast<int>(iters), f32);
+    if (!bench_path.empty()) return bench(bench_path, static_cast<int>(threads), static_cast<int>(len), static_cast<int>(options), static_cast<int>(iters), f32, prof);
     if (serve_mode && !model.empty()) return serve(model, static_cast<int>(threads), f32);
     return usage();
 }

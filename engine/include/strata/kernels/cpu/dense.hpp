@@ -1,7 +1,11 @@
 // CPU 上的 dense 運算：System 1 模型（Laya、Needle 3）共用。
 //
-// GEMM 的 panel 打包與 AVX2 微核取自 src/ling32/ling32_vision.cpp（那份在匿名命名空間，不對外），
-// 這裡改用常駐執行緒池，避免每次呼叫都開執行緒。x86 有 AVX2＋FMA 時走 AVX2，否則走純量版本，兩者每個元素都是逐 k 的一次 fused multiply-add。
+// GEMM 有兩條路徑，每個輸出元素都是從 bias 起、逐 k 一次 fused multiply-add，兩條路徑結果逐位元相同：
+//   M ≥ 16 且有 AVX2＋FMA：A 打包成 6 列一組、W 由各任務自己打包成 16 欄一組（F16 用 F16C 轉換），
+//   沿 M、N 兩維切任務，6×16 微核心的 12 個累加器留在暫存器；add 時乘積在任務內的區塊緩衝累加完才加進 C。
+//   其他情況：panel 打包與 AVX2 微核取自 src/ling32/ling32_vision.cpp，只沿 N 切任務；沒有 AVX2 時走純量版本。
+// 雙向注意力在 L ≥ 16、D 為 16 的倍數時用同一個 6×16 微核心算 QKᵀ 與 PV，softmax 向量化。
+// 環境變數 STRATA_DENSE_REF=1 讓 GEMM、打包、注意力與 gelu_mul 改走原本的實作，供對照與量測。
 #pragma once
 
 #include <atomic>
@@ -14,7 +18,7 @@
 
 namespace strata::cpu {
 
-// 常駐執行緒池。parallel_for 由呼叫端執行緒一起分擔工作，做完才返回。
+// 常駐執行緒池。parallel_for 由呼叫端執行緒一起分擔工作，做完才返回；任務以 atomic 計數器動態分配。
 class ThreadPool {
 public:
     explicit ThreadPool(int threads);
@@ -36,9 +40,11 @@ private:
     const std::function<void(int, int)>* fn_ = nullptr;
     int n_ = 0;
     std::atomic<int> next_{0};
-    int running_ = 0;
-    uint64_t generation_ = 0;
-    bool stop_ = false;
+    // 工作者等新一代、主執行緒等 running_ 歸零時，先自旋約 200 µs 再改用 condvar 睡眠，
+    // 省下每次 parallel_for 的喚醒延遲（一次前向有數百次）。generation_ 以 release 遞增，發布 fn_、n_、running_、stop_。
+    std::atomic<int> running_{0};
+    std::atomic<uint64_t> generation_{0};
+    std::atomic<bool> stop_{false};
 };
 
 enum class WType : uint8_t { F32, BF16, F16, CQ };
@@ -56,6 +62,15 @@ struct WRef {
     const float* codebook = nullptr;   // CQ：2^bits 個值
     int bits = 0, group = 0;           // CQ
 };
+
+// 量測：on 時，gemm、attention、layer_norm、rope 的公開入口各自累計牆鐘時間（毫秒，巢狀呼叫只計最外層）。
+// 這些入口都在呼叫端的執行緒同步完成，所以累計值就是前向時間中各類運算的占用。
+struct Profile {
+    bool on = false;
+    double gemm = 0, attention = 0, norm = 0, rope = 0;
+    long gemm_calls = 0;
+};
+Profile& profile();
 
 bool has_avx2_fma();
 float bf16_to_f32(uint16_t v);
@@ -78,6 +93,9 @@ void hadamard_groups(float* x, int n, int group);
 void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const float* b, float* y, int rows, int D, float eps);
 
 float gelu_erf(float x);
+// out[i] = gelu_erf(u[i]) · gate[i]，i ∈ [0, n)。有 AVX2 時 erf 改用 PyTorch 向量化 erf 的同一公式
+//（Abramowitz–Stegun 7.1.26，絕對誤差 ≤ 1.5e-7），否則逐元素呼叫 gelu_erf。
+void gelu_mul(const float* u, const float* gate, float* out, int n);
 
 // 雙向多頭注意力，每個查詢只看 |i - j| ≤ half_window 的鍵（half_window < 0 表示全域）。
 // q、k、v、out 都是 [L, H*D] 列優先，第 h 頭佔 [h*D, (h+1)*D)。key_valid 為 nullptr 時全部有效。

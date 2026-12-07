@@ -2,9 +2,12 @@
 #include "strata/kernels/cpu/dense.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define SD_X86 1
@@ -16,6 +19,23 @@ namespace strata::cpu {
 
 // ---------------------------------------------------------------- 執行緒池
 
+namespace {
+
+// 自旋等 pred 成立，最多約 200 µs（每 64 次 pause 看一次時間）；逾時回傳 false，由呼叫端改用 condvar 睡眠
+template <class Pred>
+bool spin_until(Pred pred) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (unsigned i = 0;; ++i) {
+        if (pred()) return true;
+#ifdef SD_X86
+        _mm_pause();
+#endif
+        if ((i & 63) == 63 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(200)) return false;
+    }
+}
+
+}  // namespace
+
 ThreadPool::ThreadPool(int threads) : threads_(std::max(1, threads)) {
     for (int i = 1; i < threads_; ++i) pool_.emplace_back([this, i] { worker(i); });
 }
@@ -23,8 +43,8 @@ ThreadPool::ThreadPool(int threads) : threads_(std::max(1, threads)) {
 ThreadPool::~ThreadPool() {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-        ++generation_;
+        stop_.store(true, std::memory_order_relaxed);
+        generation_.fetch_add(1, std::memory_order_release);
     }
     start_.notify_all();
     for (auto& t : pool_) t.join();
@@ -33,25 +53,25 @@ ThreadPool::~ThreadPool() {
 void ThreadPool::worker(int id) {
     uint64_t seen = 0;
     for (;;) {
-        const std::function<void(int, int)>* fn = nullptr;
-        int n = 0;
-        {
+        auto fresh = [&] { return generation_.load(std::memory_order_acquire) != seen; };
+        if (!spin_until(fresh)) {
             std::unique_lock<std::mutex> lk(mu_);
-            start_.wait(lk, [&] { return generation_ != seen; });
-            seen = generation_;
-            if (stop_) return;
-            fn = fn_;
-            n = n_;
+            start_.wait(lk, fresh);
         }
+        seen = generation_.load(std::memory_order_acquire);
+        if (stop_.load(std::memory_order_relaxed)) return;
+        const std::function<void(int, int)>* fn = fn_;
+        const int n = n_;
         for (int i; (i = next_.fetch_add(1)) < n;) (*fn)(i, id);
-        {
+        if (running_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (--running_ == 0) done_.notify_one();
+            done_.notify_one();
         }
     }
 }
 
-// 每個工作者在每一代都會醒來並遞減 running_ 一次；主執行緒等到 running_ 歸零才開下一代，所以不會有工作者跳過某一代。
+// 每個工作者在每一代都會醒來並遞減 running_ 一次；主執行緒等到 running_ 歸零才開下一代，所以不會有工作者跳過某一代，
+// 也不會有上一代的工作者還在讀 fn_、n_、next_。
 void ThreadPool::parallel_for(int n, const std::function<void(int, int)>& fn) {
     if (n <= 0) return;
     if (threads_ == 1 || n == 1) {
@@ -62,16 +82,56 @@ void ThreadPool::parallel_for(int n, const std::function<void(int, int)>& fn) {
         std::lock_guard<std::mutex> lk(mu_);
         fn_ = &fn;
         n_ = n;
-        next_.store(0);
-        running_ = threads_ - 1;
-        ++generation_;
+        next_.store(0, std::memory_order_relaxed);
+        running_.store(threads_ - 1, std::memory_order_relaxed);
+        generation_.fetch_add(1, std::memory_order_release);
     }
     start_.notify_all();
     for (int i; (i = next_.fetch_add(1)) < n;) fn(i, 0);
-    std::unique_lock<std::mutex> lk(mu_);
-    done_.wait(lk, [&] { return running_ == 0; });
+    auto done = [&] { return running_.load(std::memory_order_acquire) == 0; };
+    if (!spin_until(done)) {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_.wait(lk, done);
+    }
     fn_ = nullptr;
 }
+
+// ---------------------------------------------------------------- 量測
+
+Profile& profile() {
+    static Profile p;
+    return p;
+}
+
+namespace {
+
+// STRATA_DENSE_REF=1：GEMM、打包與注意力改走原本的實作（對照與量測用）
+bool use_ref() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_DENSE_REF");
+        return e && *e && *e != '0';
+    }();
+    return v;
+}
+
+// 最外層的入口才計時：gemm(add) 內部再呼叫 gemm 時不重複累計
+struct Timed {
+    static inline thread_local int depth = 0;
+    double* acc = nullptr;
+    std::chrono::steady_clock::time_point t0;
+    explicit Timed(double Profile::*field) {
+        if (depth++ == 0 && profile().on) {
+            acc = &(profile().*field);
+            t0 = std::chrono::steady_clock::now();
+        }
+    }
+    ~Timed() {
+        --depth;
+        if (acc) *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------- 基本工具
 
@@ -116,6 +176,47 @@ float f16_to_f32(uint16_t h) {
 }
 
 float gelu_erf(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071067811865476f)); }
+
+#ifdef SD_X86
+namespace {
+SD_AVX2 __m256 exp256(__m256 x);
+}
+
+// PyTorch 的 Vectorized<float>::erf（aten/src/ATen/cpu/vec/vec256/vec256_float.h）同款：
+// erf(|x|) = 1 − t·(a1 + t·(a2 + t·(a3 + t·(a4 + t·a5))))·exp(−x²)，t = 1 / (1 + p·|x|)，再補回正負號
+SD_AVX2 static void gelu_mul_avx2(const float* u, const float* gate, float* out, int n) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f), one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f), rs2 = _mm256_set1_ps(0.7071067811865476f);
+    const __m256 p = _mm256_set1_ps(0.3275911f), a1 = _mm256_set1_ps(0.254829592f), a2 = _mm256_set1_ps(-0.284496736f),
+                 a3 = _mm256_set1_ps(1.421413741f), a4 = _mm256_set1_ps(-1.453152027f), a5 = _mm256_set1_ps(1.061405429f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(u + i);
+        const __m256 z = _mm256_mul_ps(x, rs2);
+        const __m256 sgn = _mm256_and_ps(z, sign_mask), az = _mm256_andnot_ps(sign_mask, z);
+        const __m256 t = _mm256_div_ps(one, _mm256_fmadd_ps(p, az, one));
+        __m256 r = _mm256_fmadd_ps(a5, t, a4);
+        r = _mm256_fmadd_ps(r, t, a3);
+        r = _mm256_fmadd_ps(r, t, a2);
+        r = _mm256_fmadd_ps(r, t, a1);
+        r = _mm256_mul_ps(r, t);
+        const __m256 e = exp256(_mm256_xor_ps(_mm256_mul_ps(az, az), sign_mask));
+        const __m256 erf = _mm256_xor_ps(_mm256_fnmadd_ps(r, e, one), sgn);
+        const __m256 g = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(g, _mm256_loadu_ps(gate + i)));
+    }
+    for (; i < n; ++i) out[i] = gelu_erf(u[i]) * gate[i];
+}
+#endif
+
+void gelu_mul(const float* u, const float* gate, float* out, int n) {
+#ifdef SD_X86
+    if (has_avx2_fma() && !use_ref()) {
+        gelu_mul_avx2(u, gate, out, n);
+        return;
+    }
+#endif
+    for (int i = 0; i < n; ++i) out[i] = gelu_erf(u[i]) * gate[i];
+}
 
 // ---------------------------------------------------------------- CQ
 
@@ -182,7 +283,7 @@ namespace {
 constexpr int kNR = 16, kMR = 6, kKC = 512;
 
 // panel[k * 16 + j] = W(n0 + j, k)，j ≥ nc 補 0。CQ 時是旋轉域的權重 codebook[idx] · norm（K 已補到 group 的倍數）。
-void pack_panel(const WRef& W, int n0, int nc, int K, float* panel) {
+void pack_panel_ref(const WRef& W, int n0, int nc, int K, float* panel) {
     if (nc < kNR) std::memset(panel, 0, sizeof(float) * static_cast<size_t>(K) * kNR);
     for (int j = 0; j < nc; ++j) {
         if (W.type == WType::CQ) {
@@ -207,6 +308,72 @@ void pack_panel(const WRef& W, int n0, int nc, int K, float* panel) {
             for (int k = 0; k < K; ++k) panel[static_cast<size_t>(k) * kNR + j] = row[k];
         }
     }
+}
+
+#ifdef SD_X86
+bool has_f16c() {
+    static const bool ok = __builtin_cpu_supports("f16c");
+    return ok;
+}
+
+// 8 列 × 8 欄的 r[0..8)（第 i 列是 r[i]）原地轉置成第 i 欄
+__attribute__((target("avx2,fma,f16c"))) inline void transpose8(__m256* r) {
+    const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    const __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    const __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    const __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44), u1 = _mm256_shuffle_ps(t0, t2, 0xee);
+    const __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44), u3 = _mm256_shuffle_ps(t1, t3, 0xee);
+    const __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44), u5 = _mm256_shuffle_ps(t4, t6, 0xee);
+    const __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44), u7 = _mm256_shuffle_ps(t5, t7, 0xee);
+    r[0] = _mm256_permute2f128_ps(u0, u4, 0x20), r[1] = _mm256_permute2f128_ps(u1, u5, 0x20);
+    r[2] = _mm256_permute2f128_ps(u2, u6, 0x20), r[3] = _mm256_permute2f128_ps(u3, u7, 0x20);
+    r[4] = _mm256_permute2f128_ps(u0, u4, 0x31), r[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
+    r[6] = _mm256_permute2f128_ps(u2, u6, 0x31), r[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+// pack_panel 的 AVX2 版（F32、F16、BF16，且 nc == kNR）：每 8 個 k 讀 16 列、轉成 float、轉置後連續寫出。
+// F16 用 F16C 的 vcvtph2ps，對次正規數、無窮大與一般值都是精確轉換，與 f16_to_f32 相同；K 的尾數交給純量迴圈。
+__attribute__((target("avx2,fma,f16c"))) void pack_panel16_avx2(const WRef& W, int n0, int K, float* panel) {
+    const int K8 = K / 8 * 8;
+    for (int k = 0; k < K8; k += 8) {
+        __m256 r[16];
+        for (int j = 0; j < 16; ++j) {
+            const size_t off = static_cast<size_t>(n0 + j) * W.ld + k;
+            if (W.type == WType::F16) {
+                r[j] = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const uint16_t*>(W.p) + off)));
+            } else if (W.type == WType::BF16) {
+                const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const uint16_t*>(W.p) + off));
+                r[j] = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            } else {
+                r[j] = _mm256_loadu_ps(static_cast<const float*>(W.p) + off);
+            }
+        }
+        transpose8(r);
+        transpose8(r + 8);
+        for (int t = 0; t < 8; ++t) {
+            _mm256_storeu_ps(panel + static_cast<size_t>(k + t) * kNR, r[t]);
+            _mm256_storeu_ps(panel + static_cast<size_t>(k + t) * kNR + 8, r[8 + t]);
+        }
+    }
+    for (int j = 0; j < 16; ++j)
+        for (int k = K8; k < K; ++k) {
+            const size_t off = static_cast<size_t>(n0 + j) * W.ld + k;
+            panel[static_cast<size_t>(k) * kNR + j] = W.type == WType::F16    ? f16_to_f32(static_cast<const uint16_t*>(W.p)[off])
+                                                      : W.type == WType::BF16 ? bf16_to_f32(static_cast<const uint16_t*>(W.p)[off])
+                                                                              : static_cast<const float*>(W.p)[off];
+        }
+}
+#endif
+
+void pack_panel(const WRef& W, int n0, int nc, int K, float* panel) {
+#ifdef SD_X86
+    if (nc == kNR && W.type != WType::CQ && has_avx2_fma() && has_f16c() && !use_ref()) {
+        pack_panel16_avx2(W, n0, K, panel);
+        return;
+    }
+#endif
+    pack_panel_ref(W, n0, nc, K, panel);
 }
 
 template <int MR>
@@ -265,11 +432,20 @@ void micro_dispatch(bool avx, int mr, const float* A, int64_t lda, const float* 
 }
 
 void gemm_core(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc);
+void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc,
+                 bool add);
+bool packed_ok(int M);
 
 }  // namespace
 
 void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc, bool add) {
+    const Timed timed(&Profile::gemm);
+    if (Timed::depth == 1 && profile().on) ++profile().gemm_calls;
     if (M <= 0 || N <= 0) return;
+    if (add && W.type != WType::CQ && packed_ok(M)) {
+        gemm_packed(pool, M, N, K, A, lda, W, bias, C, ldc, true);
+        return;
+    }
     if (add) {
         std::vector<float> tmp(static_cast<size_t>(M) * N);
         gemm(pool, M, N, K, A, lda, W, bias, tmp.data(), N, false);
@@ -290,10 +466,12 @@ void gemm(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, co
                 hadamard_groups(d, Kp, G);
             }
         });
-        gemm_core(pool, M, N, Kp, rot.data(), Kp, W, bias, C, ldc);
+        if (packed_ok(M)) gemm_packed(pool, M, N, Kp, rot.data(), Kp, W, bias, C, ldc, false);
+        else gemm_core(pool, M, N, Kp, rot.data(), Kp, W, bias, C, ldc);
         return;
     }
-    gemm_core(pool, M, N, K, A, lda, W, bias, C, ldc);
+    if (packed_ok(M)) gemm_packed(pool, M, N, K, A, lda, W, bias, C, ldc, false);
+    else gemm_core(pool, M, N, K, A, lda, W, bias, C, ldc);
 }
 
 namespace {
@@ -331,9 +509,271 @@ void gemm_core(ThreadPool& pool, int M, int N, int K, const float* A, int64_t ld
 
 }  // namespace
 
+// ---------------------------------------------------------------- 打包 GEMM 與分塊注意力（AVX2）
+//
+// gemm：M ≥ 16 且有 AVX2 時，A 依 6 列一組打包成 [k][6]，W 依 16 欄一組打包成 [k][16]（各一次），
+// 再沿 M、N 兩維切成任務；任務內 K 每 256 一段，B 的一段（16 KB）留在 L1、A 的區塊留在 L2。
+// 每個輸出元素仍是從 bias 起、沿 k 依序 FMA，與 gemm_core 的運算順序相同，結果逐位元一致。
+// attention_bidir：每頭每 24 個查詢一塊，QKᵀ 與 PV 都用同一個 6×16 微核心；softmax 用向量化 exp。
+// STRATA_DENSE_REF=1 時改走原本的實作（對照與量測用）。
+
+namespace {
+
+
+constexpr int kKB = 256;  // 打包 GEMM 的 K 分段
+
+#ifdef SD_X86
+// C[r][0..16) (r < mr、欄 < nc) = init + Σ_k Ap[k*6 + r] · B[k*ldb + j]
+// init：accumulate 時為 C 原值，否則為 bias（可為 nullptr，即 0）
+SD_AVX2 void kern6x16(int kc, const float* Ap, const float* B, int64_t ldb, float* C, int64_t ldc, int mr, int nc, bool accumulate,
+                      const float* bias) {
+    // 累加器用 12 個具名變數：寫成陣列時 GCC 會給它堆疊位址，內層迴圈每次 FMA 後都寫回堆疊
+    alignas(32) float tmp[6 * 16];
+    alignas(32) float bb[16] = {};
+    const bool edge = mr < 6 || nc < 16;
+    const float* src;
+    int64_t ls;
+    if (accumulate) {
+        if (edge) {
+            std::memset(tmp, 0, sizeof tmp);
+            for (int r = 0; r < mr; ++r) std::memcpy(tmp + r * 16, C + static_cast<size_t>(r) * ldc, sizeof(float) * nc);
+            src = tmp, ls = 16;
+        } else {
+            src = C, ls = ldc;
+        }
+    } else {
+        if (bias) std::memcpy(bb, bias, sizeof(float) * nc);
+        src = bb, ls = 0;
+    }
+#define SD_LD(r) \
+    __m256 c##r##0 = _mm256_loadu_ps(src + (r) * ls), c##r##1 = _mm256_loadu_ps(src + (r) * ls + 8);
+    SD_LD(0) SD_LD(1) SD_LD(2) SD_LD(3) SD_LD(4) SD_LD(5)
+#undef SD_LD
+    for (int k = 0; k < kc; ++k) {
+        const float* b = B + static_cast<size_t>(k) * ldb;
+        const __m256 b0 = _mm256_loadu_ps(b), b1 = _mm256_loadu_ps(b + 8);
+        const float* a = Ap + static_cast<size_t>(k) * 6;
+#define SD_FMA(r)                                  \
+    {                                              \
+        const __m256 x = _mm256_broadcast_ss(a + (r)); \
+        c##r##0 = _mm256_fmadd_ps(x, b0, c##r##0);   \
+        c##r##1 = _mm256_fmadd_ps(x, b1, c##r##1);   \
+    }
+        SD_FMA(0) SD_FMA(1) SD_FMA(2) SD_FMA(3) SD_FMA(4) SD_FMA(5)
+#undef SD_FMA
+    }
+    float* dst = edge ? tmp : C;
+    const int64_t ld = edge ? 16 : ldc;
+#define SD_ST(r) _mm256_storeu_ps(dst + (r) * ld, c##r##0), _mm256_storeu_ps(dst + (r) * ld + 8, c##r##1);
+    SD_ST(0) SD_ST(1) SD_ST(2) SD_ST(3) SD_ST(4) SD_ST(5)
+#undef SD_ST
+    if (edge)
+        for (int r = 0; r < mr; ++r) std::memcpy(C + static_cast<size_t>(r) * ldc, tmp + r * 16, sizeof(float) * nc);
+}
+
+// exp：Cephes 的多項式（avx_mathfun 同款），相對誤差約 2 ulp；x 先夾在 [-88.38, 88.38]
+SD_AVX2 __m256 exp256(__m256 x) {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949f)), _mm256_set1_ps(88.3762626647949f));
+    __m256 fx = _mm256_fmadd_ps(x, _mm256_set1_ps(1.44269504088896341f), _mm256_set1_ps(0.5f));
+    fx = _mm256_floor_ps(fx);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693359375f), x);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.12194440e-4f), x);
+    __m256 y = _mm256_set1_ps(1.9875691500e-4f);
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.3981999507e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894e-2f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459e-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201e-1f));
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(x, x), _mm256_add_ps(x, _mm256_set1_ps(1.0f)));
+    const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
+}
+
+SD_AVX2 inline float hmax256(__m256 v) {
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+SD_AVX2 inline float hsum256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+// p[0..n) = valid ? exp(scale·s - max) / Σ : 0；valid 為 [lo, hi] 且 key_valid（可為 nullptr）。全部無效時全為 0。
+SD_AVX2 void softmax_row(float* s, int n, int lo, int hi, const uint8_t* kv, float scale) {
+    const float ninf = -std::numeric_limits<float>::infinity();
+    for (int j = 0; j < n; ++j) {
+        const bool ok = j >= lo && j <= hi && (!kv || kv[j]);
+        s[j] = ok ? s[j] * scale : ninf;
+    }
+    __m256 vm = _mm256_set1_ps(ninf);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) vm = _mm256_max_ps(vm, _mm256_loadu_ps(s + j));
+    float mx = hmax256(vm);
+    for (; j < n; ++j) mx = std::max(mx, s[j]);
+    if (mx == ninf) {
+        std::fill(s, s + n, 0.0f);
+        return;
+    }
+    const __m256 m8 = _mm256_set1_ps(mx), neg = _mm256_set1_ps(ninf);
+    __m256 acc = _mm256_setzero_ps();
+    for (j = 0; j + 8 <= n; j += 8) {
+        const __m256 x = _mm256_loadu_ps(s + j);
+        const __m256 e = _mm256_and_ps(exp256(_mm256_sub_ps(x, m8)), _mm256_cmp_ps(x, neg, _CMP_NEQ_OQ));
+        _mm256_storeu_ps(s + j, e);
+        acc = _mm256_add_ps(acc, e);
+    }
+    double sum = hsum256(acc);
+    for (; j < n; ++j) {
+        const float e = s[j] == ninf ? 0.0f : std::exp(s[j] - mx);
+        s[j] = e;
+        sum += e;
+    }
+    const __m256 inv = _mm256_set1_ps(static_cast<float>(1.0 / sum));
+    for (j = 0; j + 8 <= n; j += 8) _mm256_storeu_ps(s + j, _mm256_mul_ps(_mm256_loadu_ps(s + j), inv));
+    for (; j < n; ++j) s[j] *= static_cast<float>(1.0 / sum);
+}
+#endif
+
+// rows 列（從 A 起、列距 lda）的前 K 欄打包成 [k][6]，不足 6 列補 0
+void pack_a6(const float* A, int64_t lda, int rows, int K, float* out) {
+    for (int k = 0; k < K; ++k)
+        for (int r = 0; r < 6; ++r) out[static_cast<size_t>(k) * 6 + r] = r < rows ? A[static_cast<size_t>(r) * lda + k] : 0.0f;
+}
+
+void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc,
+                 bool add) {
+#ifdef SD_X86
+    const int nmb = (M + 5) / 6, np = (N + kNR - 1) / kNR;
+    // 任務：MB 個 6 列組 × PB 個 16 欄組。MB 先取到 A 區塊（MB·6·K 個 float）約 1 MB、留得住 L2 的大小，
+    // PB 再縮到任務數至少是執行緒數的 4 倍，不夠才縮 MB。
+    // 每個任務自己打包要用的 B panel（K×16），打包完就在 L1／L2 裡用掉，不把整個 W 展開成 FP32 寫回記憶體；
+    // M 切成 tm 塊時同一個 panel 會打包 tm 次，來源是 L3 裡的原始權重。
+    // add 時乘積先在任務自己的 6×16 區塊緩衝累加，K 全部做完才加進 C（與先算進暫存陣列再加的結果逐位元相同）。
+    int MB = std::max(1, std::min(nmb, (1 << 20) / (6 * K * 4))), PB = 8;
+    auto ntask = [&] { return ((nmb + MB - 1) / MB) * ((np + PB - 1) / PB); };
+    while (ntask() < 4 * pool.size() && PB > 1) PB /= 2;
+    while (ntask() < 4 * pool.size() && MB > 1) MB = (MB + 1) / 2;
+    const int tm = (nmb + MB - 1) / MB, tn = (np + PB - 1) / PB;
+    static thread_local std::vector<float> Ap;
+    Ap.resize(static_cast<size_t>(nmb) * K * 6);
+    float* const ap = Ap.data();  // Ap 是呼叫端執行緒的 thread_local，工作執行緒只能經由這個指標存取
+    pool.parallel_for((nmb + 7) / 8, [&](int t, int) {
+        for (int mb = t * 8; mb < std::min(nmb, t * 8 + 8); ++mb)
+            pack_a6(A + static_cast<size_t>(mb) * 6 * lda, lda, std::min(6, M - mb * 6), K, ap + static_cast<size_t>(mb) * K * 6);
+    });
+    // 任務編號先走 N：同時執行的任務共用同一個 A 區塊
+    pool.parallel_for(tm * tn, [&](int t, int) {
+        const int mb0 = (t / tn) * MB, mb1 = std::min(nmb, mb0 + MB), p0 = (t % tn) * PB, p1 = std::min(np, p0 + PB);
+        thread_local std::vector<float> lb, tb;  // 這個工作執行緒自己的 panel 與 add 用的區塊緩衝
+        lb.resize(static_cast<size_t>(K) * kNR);
+        if (add) tb.resize(static_cast<size_t>(mb1 - mb0) * 6 * kNR);
+        for (int p = p0; p < p1; ++p) {
+            const int n0 = p * kNR, nc = std::min(kNR, N - n0);
+            pack_panel(W, n0, nc, K, lb.data());
+            for (int k0 = 0; k0 < K; k0 += kKB) {
+                const int kc = std::min(kKB, K - k0);
+                for (int mb = mb0; mb < mb1; ++mb) {
+                    const int mr = std::min(6, M - mb * 6);
+                    float* dst = add ? tb.data() + static_cast<size_t>(mb - mb0) * 6 * kNR : C + static_cast<size_t>(mb) * 6 * ldc + n0;
+                    kern6x16(kc, ap + static_cast<size_t>(mb) * K * 6 + static_cast<size_t>(k0) * 6, lb.data() + static_cast<size_t>(k0) * kNR, kNR, dst,
+                             add ? kNR : ldc, add ? 6 : mr, nc, k0 > 0, k0 == 0 && bias ? bias + n0 : nullptr);
+                }
+            }
+            if (add)
+                for (int mb = mb0; mb < mb1; ++mb)
+                    for (int r = 0; r < std::min(6, M - mb * 6); ++r) {
+                        float* c = C + static_cast<size_t>(mb * 6 + r) * ldc + n0;
+                        const float* s = tb.data() + static_cast<size_t>(mb - mb0) * 6 * kNR + static_cast<size_t>(r) * kNR;
+                        for (int j = 0; j < nc; ++j) c[j] += s[j];
+                    }
+        }
+    });
+#else
+    (void)pool, (void)M, (void)N, (void)K, (void)A, (void)lda, (void)W, (void)bias, (void)C, (void)ldc, (void)add;
+#endif
+}
+
+bool packed_ok(int M) {
+#ifdef SD_X86
+    return M >= 16 && has_avx2_fma() && !use_ref();
+#else
+    (void)M;
+    return false;
+#endif
+}
+
+void attention_bidir_ref(ThreadPool& pool, const float* q, const float* k, const float* v, float* out, int L, int H, int D, int64_t ld_q,
+                         int64_t ld_kv, int64_t ld_out, int half_window, const uint8_t* key_valid, float scale);
+
+}  // namespace
+
+void attention_bidir(ThreadPool& pool, const float* q, const float* k, const float* v, float* out, int L, int H, int D, int64_t ld_q, int64_t ld_kv,
+                     int64_t ld_out, int half_window, const uint8_t* key_valid, float scale) {
+    const Timed timed(&Profile::attention);
+#ifdef SD_X86
+    if (L >= 16 && D % 16 == 0 && has_avx2_fma() && !use_ref()) {
+        constexpr int QB = 24;
+        const int Lp = (L + 15) / 16 * 16 + 16;
+        static thread_local std::vector<float> KT;
+        KT.resize(static_cast<size_t>(H) * D * Lp + 32);
+        float* const ktall = KT.data();  // 同上：thread_local 只在呼叫端執行緒有效
+        // 每頭的 Kᵀ：KT[h][d][j]，j ≥ L 補 0
+        pool.parallel_for(H, [&](int h, int) {
+            float* kt = ktall + static_cast<size_t>(h) * D * Lp;
+            for (int d = 0; d < D; ++d) std::fill(kt + static_cast<size_t>(d) * Lp + L, kt + static_cast<size_t>(d + 1) * Lp, 0.0f);
+            for (int j = 0; j < L; ++j) {
+                const float* kj = k + static_cast<size_t>(j) * ld_kv + static_cast<size_t>(h) * D;
+                for (int d = 0; d < D; ++d) kt[static_cast<size_t>(d) * Lp + j] = kj[d];
+            }
+        });
+        const int nqb = (L + QB - 1) / QB;
+        pool.parallel_for(H * nqb, [&](int task, int) {
+            const int h = task / nqb, q0 = (task % nqb) * QB, q1 = std::min(L, q0 + QB), nq = q1 - q0;
+            const int j0 = half_window < 0 ? 0 : std::max(0, q0 - half_window);
+            const int j1 = half_window < 0 ? L : std::min(L, q1 + half_window);
+            const int nk = j1 - j0, nkp = (nk + 15) / 16 * 16;
+            thread_local std::vector<float> S, Qp, Pp;
+            S.resize(static_cast<size_t>(QB) * nkp);
+            Qp.resize(static_cast<size_t>(D) * 6);
+            Pp.resize(static_cast<size_t>(nkp) * 6);
+            const float* kt = ktall + static_cast<size_t>(h) * D * Lp + j0;
+            // S = Q Kᵀ（未乘 scale）
+            for (int r0 = 0; r0 < nq; r0 += 6) {
+                const int mr = std::min(6, nq - r0);
+                pack_a6(q + static_cast<size_t>(q0 + r0) * ld_q + static_cast<size_t>(h) * D, ld_q, mr, D, Qp.data());
+                for (int c0 = 0; c0 < nkp; c0 += 16)
+                    kern6x16(D, Qp.data(), kt + c0, Lp, S.data() + static_cast<size_t>(r0) * nkp + c0, nkp, mr, 16, false, nullptr);
+            }
+            for (int r = 0; r < nq; ++r) {
+                const int i = q0 + r;
+                const int lo = half_window < 0 ? 0 : std::max(0, i - half_window) - j0;
+                const int hi = half_window < 0 ? L - 1 - j0 : std::min(L - 1, i + half_window) - j0;
+                softmax_row(S.data() + static_cast<size_t>(r) * nkp, nk, lo, hi, key_valid ? key_valid + j0 : nullptr, scale);
+            }
+            // O = P V
+            for (int r0 = 0; r0 < nq; r0 += 6) {
+                const int mr = std::min(6, nq - r0);
+                pack_a6(S.data() + static_cast<size_t>(r0) * nkp, nkp, mr, nk, Pp.data());
+                for (int d0 = 0; d0 < D; d0 += 16)
+                    kern6x16(nk, Pp.data(), v + static_cast<size_t>(j0) * ld_kv + static_cast<size_t>(h) * D + d0, ld_kv,
+                             out + static_cast<size_t>(q0 + r0) * ld_out + static_cast<size_t>(h) * D + d0, ld_out, mr, 16, false, nullptr);
+            }
+        });
+        return;
+    }
+#endif
+    attention_bidir_ref(pool, q, k, v, out, L, H, D, ld_q, ld_kv, ld_out, half_window, key_valid, scale);
+}
+
 // ---------------------------------------------------------------- LayerNorm、RoPE
 
 void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const float* b, float* y, int rows, int D, float eps) {
+    const Timed timed(&Profile::norm);
     pool.parallel_for((rows + 31) / 32, [&](int blk, int) {
         for (int r = blk * 32; r < std::min(rows, blk * 32 + 32); ++r) {
             const float* xr = x + static_cast<size_t>(r) * D;
@@ -351,6 +791,7 @@ void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const flo
 
 // 頻率與角度照 transformers 的 float32 算法：inv_freq = 1 / θ^(2i/D)，angle = pos · inv_freq
 void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0) {
+    const Timed timed(&Profile::rope);
     const int half = D / 2;
     std::vector<float> inv(half);
     for (int i = 0; i < half; ++i) inv[i] = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(D));
@@ -421,8 +862,10 @@ inline void axpy(bool avx, float a, const float* x, float* y, int n) {
 
 }  // namespace
 
-void attention_bidir(ThreadPool& pool, const float* q, const float* k, const float* v, float* out, int L, int H, int D, int64_t ld_q, int64_t ld_kv,
-                     int64_t ld_out, int half_window, const uint8_t* key_valid, float scale) {
+namespace {
+
+void attention_bidir_ref(ThreadPool& pool, const float* q, const float* k, const float* v, float* out, int L, int H, int D, int64_t ld_q,
+                         int64_t ld_kv, int64_t ld_out, int half_window, const uint8_t* key_valid, float scale) {
     constexpr int QB = 16;
     const bool avx = has_avx2_fma();
     const int nqb = (L + QB - 1) / QB;
@@ -459,8 +902,11 @@ void attention_bidir(ThreadPool& pool, const float* q, const float* k, const flo
     });
 }
 
+}  // namespace
+
 void attention_causal(ThreadPool& pool, const float* q, int64_t ld_q, const float* k, int64_t ld_k, const float* v, int64_t ld_v, float* out,
                       int64_t ld_out, int Tq, int p0, int Hq, int Hkv, int Dqk, int Dv, int window, float scale) {
+    const Timed timed(&Profile::attention);
     constexpr int QB = 8;
     const bool avx = has_avx2_fma();
     const int group = Hq / Hkv, nqb = (Tq + QB - 1) / QB;

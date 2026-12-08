@@ -7,13 +7,17 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -755,6 +759,19 @@ bool Model::load(const std::string& path, int max_seq, int chunk, int n_seq, con
     const TensorInfo* pt = P.tensor("per_layer_token_embd.weight", "BF16", {kPleRow, kVocab}, err);
     if (!pt) return false;
     P.ple_table = reinterpret_cast<const uint16_t*>(P.f->tensor_data(*pt));
+    // G2：STRATA_PLE_MLOCK=1 時把 PLE 表（BF16，約 5.6 GB）鎖在 RAM，逐 token 取列不會因頁面被換出而缺頁。
+    // 鎖不住就讓載入失敗，不默默退回未鎖定；容器要給 --ulimit memlock=-1（或 CAP_IPC_LOCK）。
+    if (const char* ev = std::getenv("STRATA_PLE_MLOCK"); ev && std::strcmp(ev, "1") == 0) {
+        const size_t bytes = static_cast<size_t>(kVocab) * kPleRow * 2;
+        const uintptr_t pg = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(P.ple_table) & ~(pg - 1);
+        const uintptr_t hi = (reinterpret_cast<uintptr_t>(P.ple_table) + bytes + pg - 1) & ~(pg - 1);
+        if (mlock(reinterpret_cast<const void*>(lo), hi - lo) != 0) {
+            err = fmt("mlock PLE 表 %.0f MiB 失敗，errno %.0f：", (hi - lo) / 1048576.0, errno) + std::strerror(errno) + "（容器要 --ulimit memlock=-1）";
+            return false;
+        }
+        std::fprintf(stderr, "[gemma4] PLE 表已 mlock %.0f MiB\n", (hi - lo) / 1048576.0);
+    }
     const TensorInfo* rf = P.tensor("rope_freqs.weight", "F32", {kHeadFull / 2}, err);
     if (!rf) return false;
 

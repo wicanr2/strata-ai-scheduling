@@ -231,141 +231,190 @@ bool Model::load(const std::string& path, int threads, std::string& err, bool f3
 }
 
 bool Model::score(const std::vector<int>& ids, const std::vector<int>& markers, int qtype, Result& out, std::string& err, const std::string& dp) {
+    std::vector<Result> r;
+    if (!score_batch({Seq{ids, markers, qtype}}, r, err, dp)) return false;
+    out = std::move(r[0]);
+    return true;
+}
+
+bool Model::score_batch(const std::vector<Seq>& seqs, std::vector<Result>& outs, std::string& err, const std::string& dp) {
     Impl& m = *p_;
     const Config& c = m.c;
     cpu::ThreadPool& pool = *m.pool;
-    const int L = static_cast<int>(ids.size()), d = c.hidden, K = static_cast<int>(markers.size());
-    if (L == 0 || L > c.max_len) {
-        err = "sequence length " + std::to_string(L) + " (1.." + std::to_string(c.max_len) + ")";
+    const int n = static_cast<int>(seqs.size()), d = c.hidden;
+    if (n == 0) {
+        err = "empty batch";
         return false;
     }
-    if (K < 2) {
-        err = "need at least 2 option markers";
+    if (!dp.empty() && n != 1) {
+        err = "dump needs a single sequence";
         return false;
     }
-    if (qtype < 0 || qtype > 2) {
-        err = "qtype must be 0, 1 or 2";
-        return false;
-    }
-    for (int id : ids)
-        if (id < 0 || id >= c.vocab) {
-            err = "token id out of range: " + std::to_string(id);
+    // off[i]：第 i 條序列在 [ΣL, d] 的起始列；koff[i]：它的選項在打分矩陣的起始列
+    std::vector<int> off(n + 1, 0), koff(n + 1, 0);
+    for (int i = 0; i < n; ++i) {
+        const Seq& s = seqs[i];
+        const std::string who = n == 1 ? std::string() : "sequence " + std::to_string(i) + ": ";
+        const int L = static_cast<int>(s.ids.size()), K = static_cast<int>(s.markers.size());
+        if (L == 0 || L > c.max_len) {
+            err = who + "sequence length " + std::to_string(L) + " (1.." + std::to_string(c.max_len) + ")";
             return false;
         }
-    for (int p : markers)
-        if (p < 0 || p >= L) {
-            err = "marker position out of range: " + std::to_string(p);
+        if (K < 2) {
+            err = who + "need at least 2 option markers";
             return false;
         }
+        if (s.qtype < 0 || s.qtype > 2) {
+            err = who + "qtype must be 0, 1 or 2";
+            return false;
+        }
+        for (int id : s.ids)
+            if (id < 0 || id >= c.vocab) {
+                err = who + "token id out of range: " + std::to_string(id);
+                return false;
+            }
+        for (int p : s.markers)
+            if (p < 0 || p >= L) {
+                err = who + "marker position out of range: " + std::to_string(p);
+                return false;
+            }
+        off[i + 1] = off[i] + L;
+        koff[i + 1] = koff[i] + K;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const size_t Ld = static_cast<size_t>(L) * d;
-    std::vector<float> x(Ld), h(Ld), qkv(static_cast<size_t>(L) * 3 * d), att(Ld);
-    std::vector<float> up(static_cast<size_t>(L) * std::max(2 * c.inter, c.head_ffn)), g(static_cast<size_t>(L) * c.inter);
+    const int T = off[n], KT = koff[n];
+    const size_t Td = static_cast<size_t>(T) * d;
+    std::vector<float> x(Td), h(Td), qkv(static_cast<size_t>(T) * 3 * d), att(Td);
+    std::vector<float> up(static_cast<size_t>(T) * std::max(2 * c.inter, c.head_ffn)), g(static_cast<size_t>(T) * c.inter);
+    auto rows = [&](float* base, int i, int width) { return base + static_cast<size_t>(off[i]) * width; };
+    auto len = [&](int i) { return off[i + 1] - off[i]; };
 
     // ---- 編碼器
-    m.embed(ids, x.data());
-    cpu::layer_norm_rows(pool, x.data(), m.emb_norm.data(), nullptr, x.data(), L, d, c.eps);
-    dump(dp, "emb", x.data(), Ld);
+    for (int i = 0; i < n; ++i) m.embed(seqs[i].ids, rows(x.data(), i, d));
+    cpu::layer_norm_rows(pool, x.data(), m.emb_norm.data(), nullptr, x.data(), T, d, c.eps);
+    dump(dp, "emb", x.data(), Td);
     const int hd = d / c.heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     for (int l = 0; l < c.layers; ++l) {
         const EncLayer& e = m.enc[l];
         const float* hin = x.data();
         if (!e.attn_norm.empty()) {
-            cpu::layer_norm_rows(pool, x.data(), e.attn_norm.data(), nullptr, h.data(), L, d, c.eps);
+            cpu::layer_norm_rows(pool, x.data(), e.attn_norm.data(), nullptr, h.data(), T, d, c.eps);
             hin = h.data();
         }
-        cpu::gemm(pool, L, 3 * d, d, hin, d, e.qkv.w, nullptr, qkv.data(), 3 * d, false);
+        cpu::gemm(pool, T, 3 * d, d, hin, d, e.qkv.w, nullptr, qkv.data(), 3 * d, false);
         const bool glob = c.is_global[l];
         const float theta = glob ? c.theta_global : c.theta_local;
-        cpu::rope_neox(pool, qkv.data(), L, c.heads, hd, 3 * d, theta);
-        cpu::rope_neox(pool, qkv.data() + d, L, c.heads, hd, 3 * d, theta);
-        cpu::attention_bidir(pool, qkv.data(), qkv.data() + d, qkv.data() + 2 * d, att.data(), L, c.heads, hd, 3 * d, 3 * d, d,
-                             glob ? -1 : c.local_attention / 2, nullptr, scale);
-        cpu::gemm(pool, L, d, d, att.data(), d, e.wo.w, nullptr, x.data(), d, true);
-        cpu::layer_norm_rows(pool, x.data(), e.mlp_norm.data(), nullptr, h.data(), L, d, c.eps);
-        cpu::gemm(pool, L, 2 * c.inter, d, h.data(), d, e.wi.w, nullptr, up.data(), 2 * c.inter, false);
-        pool.parallel_for((L + 15) / 16, [&](int blk, int) {
-            for (int r = blk * 16; r < std::min(L, blk * 16 + 16); ++r) {
+        for (int i = 0; i < n; ++i) {
+            float* q = rows(qkv.data(), i, 3 * d);
+            cpu::rope_neox(pool, q, len(i), c.heads, hd, 3 * d, theta);
+            cpu::rope_neox(pool, q + d, len(i), c.heads, hd, 3 * d, theta);
+            cpu::attention_bidir(pool, q, q + d, q + 2 * d, rows(att.data(), i, d), len(i), c.heads, hd, 3 * d, 3 * d, d,
+                                 glob ? -1 : c.local_attention / 2, nullptr, scale);
+        }
+        cpu::gemm(pool, T, d, d, att.data(), d, e.wo.w, nullptr, x.data(), d, true);
+        cpu::layer_norm_rows(pool, x.data(), e.mlp_norm.data(), nullptr, h.data(), T, d, c.eps);
+        cpu::gemm(pool, T, 2 * c.inter, d, h.data(), d, e.wi.w, nullptr, up.data(), 2 * c.inter, false);
+        pool.parallel_for((T + 15) / 16, [&](int blk, int) {
+            for (int r = blk * 16; r < std::min(T, blk * 16 + 16); ++r) {
                 const float* u = up.data() + static_cast<size_t>(r) * 2 * c.inter;
                 float* gr = g.data() + static_cast<size_t>(r) * c.inter;
                 cpu::gelu_mul(u, u + c.inter, gr, c.inter);
             }
         });
-        cpu::gemm(pool, L, d, c.inter, g.data(), c.inter, e.wo2.w, nullptr, x.data(), d, true);
+        cpu::gemm(pool, T, d, c.inter, g.data(), c.inter, e.wo2.w, nullptr, x.data(), d, true);
         if (!dp.empty()) {
             char name[16];
             std::snprintf(name, sizeof name, "layer%02d", l);
-            dump(dp, name, x.data(), Ld);
+            dump(dp, name, x.data(), Td);
         }
     }
-    cpu::layer_norm_rows(pool, x.data(), m.final_norm.data(), nullptr, x.data(), L, d, c.eps);
-    dump(dp, "last", x.data(), Ld);
+    cpu::layer_norm_rows(pool, x.data(), m.final_norm.data(), nullptr, x.data(), T, d, c.eps);
+    dump(dp, "last", x.data(), Td);
 
     // ---- 決策頭：x += type_emb[qtype]，再經 pre-norm 的 TransformerEncoderLayer（ReLU）
-    for (int r = 0; r < L; ++r)
-        for (int k = 0; k < d; ++k) x[static_cast<size_t>(r) * d + k] += m.type_emb[static_cast<size_t>(qtype) * d + k];
+    for (int i = 0; i < n; ++i) {
+        const float* te = m.type_emb.data() + static_cast<size_t>(seqs[i].qtype) * d;
+        for (int r = off[i]; r < off[i + 1]; ++r)
+            for (int k = 0; k < d; ++k) x[static_cast<size_t>(r) * d + k] += te[k];
+    }
     const int hh = d / c.head_heads;
     const float hscale = 1.0f / std::sqrt(static_cast<float>(hh));
     for (int j = 0; j < c.head_layers; ++j) {
         const HeadLayer& hl = m.head[j];
-        cpu::layer_norm_rows(pool, x.data(), hl.n1w.data(), hl.n1b.data(), h.data(), L, d, 1e-5f);
-        cpu::gemm(pool, L, 3 * d, d, h.data(), d, hl.in_proj.w, hl.in_proj.bias(), qkv.data(), 3 * d, false);
-        cpu::attention_bidir(pool, qkv.data(), qkv.data() + d, qkv.data() + 2 * d, att.data(), L, c.head_heads, hh, 3 * d, 3 * d, d, -1, nullptr,
-                             hscale);
-        cpu::gemm(pool, L, d, d, att.data(), d, hl.out_proj.w, hl.out_proj.bias(), x.data(), d, true);
-        cpu::layer_norm_rows(pool, x.data(), hl.n2w.data(), hl.n2b.data(), h.data(), L, d, 1e-5f);
-        cpu::gemm(pool, L, c.head_ffn, d, h.data(), d, hl.lin1.w, hl.lin1.bias(), up.data(), c.head_ffn, false);
-        for (size_t i = 0; i < static_cast<size_t>(L) * c.head_ffn; ++i) up[i] = std::max(0.0f, up[i]);
-        cpu::gemm(pool, L, d, c.head_ffn, up.data(), c.head_ffn, hl.lin2.w, hl.lin2.bias(), x.data(), d, true);
+        cpu::layer_norm_rows(pool, x.data(), hl.n1w.data(), hl.n1b.data(), h.data(), T, d, 1e-5f);
+        cpu::gemm(pool, T, 3 * d, d, h.data(), d, hl.in_proj.w, hl.in_proj.bias(), qkv.data(), 3 * d, false);
+        for (int i = 0; i < n; ++i) {
+            float* q = rows(qkv.data(), i, 3 * d);
+            cpu::attention_bidir(pool, q, q + d, q + 2 * d, rows(att.data(), i, d), len(i), c.head_heads, hh, 3 * d, 3 * d, d, -1, nullptr,
+                                 hscale);
+        }
+        cpu::gemm(pool, T, d, d, att.data(), d, hl.out_proj.w, hl.out_proj.bias(), x.data(), d, true);
+        cpu::layer_norm_rows(pool, x.data(), hl.n2w.data(), hl.n2b.data(), h.data(), T, d, 1e-5f);
+        cpu::gemm(pool, T, c.head_ffn, d, h.data(), d, hl.lin1.w, hl.lin1.bias(), up.data(), c.head_ffn, false);
+        for (size_t i = 0; i < static_cast<size_t>(T) * c.head_ffn; ++i) up[i] = std::max(0.0f, up[i]);
+        cpu::gemm(pool, T, d, c.head_ffn, up.data(), c.head_ffn, hl.lin2.w, hl.lin2.bias(), x.data(), d, true);
         if (!dp.empty()) {
             char name[16];
             std::snprintf(name, sizeof name, "head%d", j);
-            dump(dp, name, x.data(), Ld);
+            dump(dp, name, x.data(), Td);
         }
     }
 
-    // ---- 選項打分：scorer = LayerNorm → Linear → GELU → Linear
-    std::vector<float> mv(static_cast<size_t>(K) * d), s1(static_cast<size_t>(K) * d);
-    for (int i = 0; i < K; ++i) std::memcpy(mv.data() + static_cast<size_t>(i) * d, x.data() + static_cast<size_t>(markers[i]) * d, sizeof(float) * d);
+    // ---- 選項打分：scorer = LayerNorm → Linear → GELU → Linear；所有序列的選項併成 KT 列
+    std::vector<float> mv(static_cast<size_t>(KT) * d), s1(static_cast<size_t>(KT) * d);
+    for (int i = 0; i < n; ++i)
+        for (size_t k = 0; k < seqs[i].markers.size(); ++k)
+            std::memcpy(mv.data() + static_cast<size_t>(koff[i] + k) * d, x.data() + static_cast<size_t>(off[i] + seqs[i].markers[k]) * d,
+                        sizeof(float) * d);
     dump(dp, "marker", mv.data(), mv.size());
-    cpu::layer_norm_rows(pool, mv.data(), m.sc_ln_w.data(), m.sc_ln_b.data(), s1.data(), K, d, 1e-5f);
-    std::vector<float> s2(static_cast<size_t>(K) * d);
-    cpu::gemm(pool, K, d, d, s1.data(), d, m.sc1.w, m.sc1.bias(), s2.data(), d, false);
+    cpu::layer_norm_rows(pool, mv.data(), m.sc_ln_w.data(), m.sc_ln_b.data(), s1.data(), KT, d, 1e-5f);
+    std::vector<float> s2(static_cast<size_t>(KT) * d), logits(static_cast<size_t>(KT));
+    cpu::gemm(pool, KT, d, d, s1.data(), d, m.sc1.w, m.sc1.bias(), s2.data(), d, false);
     for (float& v : s2) v = cpu::gelu_erf(v);
-    out.logits.assign(K, 0.0f);
-    cpu::gemm(pool, K, 1, d, s2.data(), d, m.sc2.w, m.sc2.bias(), out.logits.data(), 1, false);
+    cpu::gemm(pool, KT, 1, d, s2.data(), d, m.sc2.w, m.sc2.bias(), logits.data(), 1, false);
 
-    // ---- act_head：[CLS] 向量＋選項分布摘要（top1、top1−top2、正規化熵、K/255）
-    std::vector<double> p(K);
-    const float mx = *std::max_element(out.logits.begin(), out.logits.end());
-    double sum = 0;
-    for (int i = 0; i < K; ++i) sum += p[i] = std::exp(static_cast<double>(out.logits[i]) - mx);
-    for (double& v : p) v /= sum;
-    std::vector<double> sorted(p);
-    std::sort(sorted.begin(), sorted.end(), std::greater<double>());
-    double ent = 0;
-    for (double v : p) ent -= v * std::log(std::max(v, 1e-9));
-    const double kk = std::max(2, K);
-    ent /= std::log(kk);
-    std::vector<float> feat(static_cast<size_t>(d) + 4);
-    std::memcpy(feat.data(), x.data(), sizeof(float) * d);
-    feat[d] = static_cast<float>(sorted[0]);
-    feat[d + 1] = static_cast<float>(sorted[0] - sorted[1]);
-    feat[d + 2] = static_cast<float>(ent);
-    feat[d + 3] = static_cast<float>(kk / 255.0);
-    std::vector<float> a1(256), a2(static_cast<size_t>(c.actions));
-    cpu::gemm(pool, 1, 256, d + 4, feat.data(), d + 4, m.act1.w, m.act1.bias(), a1.data(), 256, false);
+    // ---- act_head：[CLS] 向量＋選項分布摘要（top1、top1−top2、正規化熵、K/255）；n 條序列併成 n 列
+    outs.assign(n, Result{});
+    std::vector<float> feat(static_cast<size_t>(n) * (d + 4));
+    for (int i = 0; i < n; ++i) {
+        const int K = koff[i + 1] - koff[i];
+        outs[i].logits.assign(logits.begin() + koff[i], logits.begin() + koff[i + 1]);
+        const std::vector<float>& lg = outs[i].logits;
+        std::vector<double> p(K);
+        const float mx = *std::max_element(lg.begin(), lg.end());
+        double sum = 0;
+        for (int k = 0; k < K; ++k) sum += p[k] = std::exp(static_cast<double>(lg[k]) - mx);
+        for (double& v : p) v /= sum;
+        std::vector<double> sorted(p);
+        std::sort(sorted.begin(), sorted.end(), std::greater<double>());
+        double ent = 0;
+        for (double v : p) ent -= v * std::log(std::max(v, 1e-9));
+        const double kk = std::max(2, K);
+        ent /= std::log(kk);
+        float* f = feat.data() + static_cast<size_t>(i) * (d + 4);
+        std::memcpy(f, x.data() + static_cast<size_t>(off[i]) * d, sizeof(float) * d);
+        f[d] = static_cast<float>(sorted[0]);
+        f[d + 1] = static_cast<float>(sorted[0] - sorted[1]);
+        f[d + 2] = static_cast<float>(ent);
+        f[d + 3] = static_cast<float>(kk / 255.0);
+    }
+    std::vector<float> a1(static_cast<size_t>(n) * 256), a2(static_cast<size_t>(n) * c.actions);
+    cpu::gemm(pool, n, 256, d + 4, feat.data(), d + 4, m.act1.w, m.act1.bias(), a1.data(), 256, false);
     for (float& v : a1) v = cpu::gelu_erf(v);
-    cpu::gemm(pool, 1, c.actions, 256, a1.data(), 256, m.act2.w, m.act2.bias(), a2.data(), c.actions, false);
+    cpu::gemm(pool, n, c.actions, 256, a1.data(), 256, m.act2.w, m.act2.bias(), a2.data(), c.actions, false);
     dump(dp, "act_logits", a2.data(), a2.size());
-    const float amx = *std::max_element(a2.begin(), a2.end());
-    double asum = 0;
-    out.act_probs.assign(c.actions, 0.0f);
-    for (int i = 0; i < c.actions; ++i) asum += std::exp(static_cast<double>(a2[i]) - amx);
-    for (int i = 0; i < c.actions; ++i) out.act_probs[i] = static_cast<float>(std::exp(static_cast<double>(a2[i]) - amx) / asum);
-    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    for (int i = 0; i < n; ++i) {
+        const float* a = a2.data() + static_cast<size_t>(i) * c.actions;
+        const float amx = *std::max_element(a, a + c.actions);
+        double asum = 0;
+        outs[i].act_probs.assign(c.actions, 0.0f);
+        for (int k = 0; k < c.actions; ++k) asum += std::exp(static_cast<double>(a[k]) - amx);
+        for (int k = 0; k < c.actions; ++k) outs[i].act_probs[k] = static_cast<float>(std::exp(static_cast<double>(a[k]) - amx) / asum);
+        outs[i].ms = ms;
+    }
     return true;
 }
 

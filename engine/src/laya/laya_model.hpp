@@ -24,7 +24,13 @@ struct Config {
 struct Result {
     std::vector<float> logits;     // 每個選項一個，未校準
     std::vector<float> act_probs;  // softmax(act_head)，[回答, 升級]
-    double ms = 0;                 // 前向時間（不含分詞）
+    double ms = 0;                 // 前向時間（不含分詞）；score_batch 時是整批的時間
+};
+
+// score_batch 的一條序列：組好的 token、選項 [MASK] 的位置、題型（0 choice、1 score、2 noul）
+struct Seq {
+    std::vector<int> ids, markers;
+    int qtype = 0;
 };
 
 class Model {
@@ -41,6 +47,12 @@ public:
     //   emb（嵌入＋LayerNorm）、layerNN（第 NN 層編碼器輸出）、last（final norm 後）、headN、marker、act_logits
     bool score(const std::vector<int>& ids, const std::vector<int>& markers, int qtype, Result& out, std::string& err,
                const std::string& dump_prefix = std::string());
+    // 多條序列一起前向。所有序列的列接成一個 [ΣL, d]：嵌入、LayerNorm、GEMM、GELU 等逐列運算一次做完，
+    // RoPE 與注意力逐序列（位置從 0 起、不跨序列）；選項打分與 act_head 也併成一個 GEMM。
+    // GEMM 每個輸出元素的累加順序與 M 無關（kernels/cpu/dense.hpp），所以每條序列的結果應與單獨呼叫 score 逐位元相同，
+    // strata-laya --batch-check 驗證這點。dump_prefix 只在一條序列時可用。score 是一條序列的 score_batch。
+    bool score_batch(const std::vector<Seq>& seqs, std::vector<Result>& out, std::string& err,
+                     const std::string& dump_prefix = std::string());
 
 private:
     struct Impl;

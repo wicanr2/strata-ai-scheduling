@@ -37,7 +37,18 @@ for line in sys.stdin:
         break
     if line.startswith("SLEEP "):
         time.sleep(float(line.split()[1]))
+    time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     cpus = ",".join(map(str, sorted(os.sched_getaffinity(0)))) if hasattr(os, "sched_getaffinity") else "-"
+    if line.startswith("BATCH "):  # 每段一行；有一段含 bad 時整批回 ERR
+        segs = line.split()[1:]
+        if any("bad" in s for s in segs):
+            print("ERR BATCH: bad segment", flush=True)
+        else:
+            print("\n".join(f"R pid={os.getpid()} cpus={cpus} n={len(segs)} {s}" for s in segs), flush=True)
+        continue
+    if "bad" in line:
+        print("ERR bad", flush=True)
+        continue
     print(f"R pid={os.getpid()} cpus={cpus} {line}", flush=True)
 '''
 
@@ -165,6 +176,78 @@ class EnginePoolTest(unittest.TestCase):
             D.start_engines(self.argv(), 0, None)
         with self.assertRaises(ValueError):
             D.start_engines(self.argv(), 2, [{0}])
+
+    def _batch_jobs(self, batcher, payloads, gap=0.05):
+        """依序（間隔 gap 秒）從不同執行緒送出 payloads，回各自的 (回應, 排隊毫秒, 批次題數)。"""
+        out = [None] * len(payloads)
+
+        def one(i):
+            out[i] = batcher.send(0, [1, 2], payloads[i])
+
+        ts = []
+        for i in range(len(payloads)):
+            t = threading.Thread(target=one, args=(i,))
+            t.start()
+            ts.append(t)
+            time.sleep(gap)
+        for t in ts:
+            t.join()
+        return out
+
+    def test_batcher_groups_queued(self):
+        os.environ["FAKE_SLEEP"] = "0.3"
+        try:
+            engines = D.start_engines(self.argv(), 1, None)
+        finally:
+            del os.environ["FAKE_SLEEP"]
+        try:
+            b = D.Batcher(engines, 4)
+            out = self._batch_jobs(b, [[5], [6], [7], [8], [9]])
+            self.assertTrue(out[0][0].endswith("SCORE qtype=0 markers=1,2 5"))  # 第一題來時佇列是空的：單題 SCORE
+            self.assertEqual(out[0][2], 1)
+            for i, ids in enumerate((6, 7, 8, 9), start=1):  # 第一題前向期間到的四題併成一批
+                reply, _, size = out[i]
+                self.assertEqual(size, 4)
+                self.assertTrue(reply.endswith(f"n=4 0:1,2:{ids}"), reply)
+        finally:
+            for e in engines:
+                e.close()
+
+    def test_batcher_err_falls_back(self):
+        os.environ["FAKE_SLEEP"] = "0.3"
+        try:
+            engines = D.start_engines(self.argv(), 1, None)
+        finally:
+            del os.environ["FAKE_SLEEP"]
+        try:
+            b = D.Batcher(engines, 8)
+            out = [None] * 4
+            errs = [None] * 4
+
+            def one(i, ids):
+                try:
+                    out[i] = b.send(0, [1, 2], ids)
+                except Exception as e:  # noqa: BLE001
+                    errs[i] = e
+
+            payloads = [[5], [6], ["bad"], [7]]
+            ts = []
+            for i, p in enumerate(payloads):
+                t = threading.Thread(target=one, args=(i, p))
+                t.start()
+                ts.append(t)
+                time.sleep(0.05)
+            for t in ts:
+                t.join()
+            self.assertEqual(errs, [None] * 4)
+            self.assertTrue(out[1][0].endswith("SCORE qtype=0 markers=1,2 6"))  # BATCH 回 ERR 後逐題 SCORE
+            self.assertEqual(out[2][0], "ERR bad")
+            self.assertTrue(out[3][0].endswith("SCORE qtype=0 markers=1,2 7"))
+            with self.assertRaises(D.laya_kind.BadRequest):
+                b.send(0, [1, 2], [5], dump="x")
+        finally:
+            for e in engines:
+                e.close()
 
     def test_needle_spawn(self):
         from serve import needle_server as N

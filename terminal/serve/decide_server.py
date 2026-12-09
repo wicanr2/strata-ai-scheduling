@@ -9,10 +9,11 @@ serve/server.py 的請求路徑圍繞生成協定（GEN／T／DONE、取樣、ch
     POST /v1/decide   {"state": <字串或 JSON>, "questions": {<qid>: {"type": "choice"|"score"|"noul", "instructions": ..., "criteria": ...}}}
                       回 {"model", "answers": {<qid>: ...}, "usage": {"input_tokens", "output_tokens": 0}, "timing": {...}}
 答案欄位見 serve/laya_kind.py。一個引擎行程一次處理一筆；--engines K 開 K 個行程，最多 K 筆請求同時處理，
-同一筆請求的多個題目在同一個引擎依序送出。timing.queue_ms 是等待閒置引擎的時間，total_ms 含等待。
+同一筆請求的多個題目依序送出。--batch B 時，各引擎把佇列裡已有的題目（最多 B 題）併成一次前向（Batcher），
+不另等待；timing.batch_size 是該請求的題目所在批次的最大題數。timing.queue_ms 是等待引擎的時間，total_ms 含等待。
 
 用法：
-    python -m serve.decide_server --engine <strata-laya> --model <laya.gguf> [--threads 8] [--engines 1] [--engine-cpus auto|0-5/6-11] [--host 127.0.0.1] [--port 8096]
+    python -m serve.decide_server --engine <strata-laya> --model <laya.gguf> [--threads 8] [--engines 1] [--engine-cpus auto|0-5/6-11] [--batch 1] [--host 127.0.0.1] [--port 8096]
 只用標準函式庫（http.server），與 serve/server.py 相同。
 """
 from __future__ import annotations
@@ -192,9 +193,71 @@ def start_engines(argv: list[str], k: int, cpu_sets: list[set[int]] | None) -> l
     return out
 
 
+class Batcher:
+    """--batch B（B > 1）：每個引擎一條工作執行緒。執行緒先等到佇列裡有一題，再把當下已在佇列的題目一起取出（最多 B 題），
+    合成一個 BATCH 送給自己的引擎；不為了湊批而等待，所以只有一題時照舊送 SCORE，延遲與不批次相同。
+    做法同 llama.cpp tools/server 的 update_slots：每一輪把當時待處理的請求併成一個 batch。
+    引擎對 BATCH 回 ERR 時改成逐題 SCORE，只有出錯的那一題失敗。"""
+
+    class Job:
+        __slots__ = ("seg", "line", "reply", "err", "done", "t_submit", "t_start", "size")
+
+        def __init__(self, seg: str, line: str):
+            self.seg, self.line, self.reply, self.err = seg, line, None, None
+            self.done = threading.Event()
+            self.t_submit = time.perf_counter()
+            self.t_start, self.size = self.t_submit, 1
+
+    def __init__(self, engines: list[Engine], max_batch: int):
+        if max_batch < 2:
+            raise ValueError(f"max_batch must be >= 2, got {max_batch}")
+        self.q: queue.Queue = queue.Queue()
+        self.max_batch = max_batch
+        for e in engines:
+            threading.Thread(target=self._run, args=(e,), daemon=True).start()
+
+    def send(self, qtype: int, markers: list[int], ids: list[int], dump: str | None = None) -> tuple[str, float, int]:
+        """送出一題、等到結果，回 (回應行, 排隊毫秒, 所在批次的題數)。"""
+        if dump:
+            raise laya_kind.BadRequest("dump is not available with --batch")
+        job = Batcher.Job(laya_kind.batch_segment(qtype, markers, ids), laya_kind.score_line(qtype, markers, ids))
+        self.q.put(job)
+        job.done.wait()
+        if job.err is not None:
+            raise job.err
+        return job.reply, (job.t_start - job.t_submit) * 1000, job.size
+
+    def _run(self, eng: Engine):
+        while True:
+            jobs = [self.q.get()]
+            while len(jobs) < self.max_batch:
+                try:
+                    jobs.append(self.q.get_nowait())
+                except queue.Empty:
+                    break
+            t = time.perf_counter()
+            for j in jobs:
+                j.t_start, j.size = t, len(jobs)
+            try:
+                if len(jobs) == 1:
+                    replies = [eng.request(jobs[0].line)]
+                else:
+                    replies = eng.request_lines("BATCH " + " ".join(j.seg for j in jobs), len(jobs))
+                    if replies[0].startswith("ERR"):
+                        replies = [eng.request(j.line) for j in jobs]
+                for j, r in zip(jobs, replies):
+                    j.reply = r
+            except Exception as e:  # 引擎結束或逾時：這一批都失敗
+                for j in jobs:
+                    j.err = e if isinstance(e, RuntimeError) else RuntimeError(str(e))
+            finally:
+                for j in jobs:
+                    j.done.set()
+
+
 class LayaService:
     def __init__(self, model: str, engine_exe: str, threads: int, name: str | None = None,
-                 engines: int = 1, cpu_sets: list[set[int]] | None = None):
+                 engines: int = 1, cpu_sets: list[set[int]] | None = None, batch: int = 1):
         t0 = time.monotonic()
         meta = GGUFFile(pathlib.Path(model)).metadata
         if meta.get("general.architecture") != laya_kind.ARCH:
@@ -221,6 +284,7 @@ class LayaService:
         if self.engine.max_len < self.max_len:
             self.close()
             raise RuntimeError(f"engine READY {self.engine.max_len} < laya.max_len {self.max_len}")
+        self.batcher = Batcher(self.pool.items, batch) if batch > 1 else None
 
     def close(self):
         for e in self.pool.items:
@@ -235,15 +299,19 @@ class LayaService:
         state = body.get("state", "")
         dump = body.get("dump")
         t_all = time.perf_counter()
-        with self.pool.acquire() as eng:
-            wait_ms = (time.perf_counter() - t_all) * 1000
-            out = self._decide(eng, qs, state, dump, body)
-        out["timing"]["queue_ms"] = round(wait_ms, 3)
+        if self.batcher is not None and not dump:
+            out = self._decide(self.batcher.send, qs, state, None, body)
+        else:
+            with self.pool.acquire() as eng:
+                wait_ms = (time.perf_counter() - t_all) * 1000
+                out = self._decide(lambda qt, mk, ids, dn: (eng.request(laya_kind.score_line(qt, mk, ids, dn)), 0.0, 1), qs, state, dump, body)
+            out["timing"]["queue_ms"] = round(out["timing"]["queue_ms"] + wait_ms, 3)
         out["timing"]["total_ms"] = round((time.perf_counter() - t_all) * 1000, 3)
         return out
 
-    def _decide(self, eng: Engine, qs: dict, state, dump, body: dict) -> dict:
-        answers, n_tok, tok_ms, eng_ms, fwd_ms = {}, 0, 0.0, 0.0, 0.0
+    def _decide(self, send, qs: dict, state, dump, body: dict) -> dict:
+        """send(qtype, markers, ids, dump 名稱) 回 (引擎回應行, 排隊毫秒, 批次題數)。"""
+        answers, n_tok, tok_ms, eng_ms, fwd_ms, q_ms, bsize = {}, 0, 0.0, 0.0, 0.0, 0.0, 1
         t_all = time.perf_counter()
         for qid, q in qs.items():
             iq = laya_kind.to_internal(qid, q)
@@ -254,8 +322,9 @@ class LayaService:
             if len(markers) != k:
                 raise laya_kind.BadRequest(f"question {qid!r}: {k - len(markers)} option(s) fall outside max_len")
             qt = laya_kind.QTYPES[iq["t"]]
-            line = laya_kind.score_line(qt, markers, ids, f"{dump}.{qid}" if dump else None)
-            logits, act, ms = laya_kind.parse_reply(eng.request(line))
+            reply, wq, bs = send(qt, markers, ids, f"{dump}.{qid}" if dump else None)
+            logits, act, ms = laya_kind.parse_reply(reply)
+            q_ms, bsize = q_ms + wq, max(bsize, bs)
             t2 = time.perf_counter()
             temp = laya_kind.temperature_for(self.temperature, self.temp_by_options, qt, k)
             answers[qid] = laya_kind.make_answer(iq, logits, act, temp)
@@ -268,7 +337,8 @@ class LayaService:
         total = (time.perf_counter() - t_all) * 1000
         return {"model": self.name, "answers": answers, "usage": {"input_tokens": n_tok, "output_tokens": 0},
                 "timing": {"tokenize_ms": round(tok_ms, 3), "engine_roundtrip_ms": round(eng_ms, 3),
-                           "engine_forward_ms": round(fwd_ms, 3), "total_ms": round(total, 3)}}
+                           "engine_forward_ms": round(fwd_ms, 3), "queue_ms": round(q_ms, 3), "batch_size": bsize,
+                           "total_ms": round(total, 3)}}
 
 
 def make_handler(svc: LayaService):
@@ -290,7 +360,7 @@ def make_handler(svc: LayaService):
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 self._send(200, {"status": "ok", "engine": svc.engine.info, "engines": len(svc.pool),
-                                 "tokenizer_load_s": round(svc.load_s, 3)})
+                                 "batch": svc.batcher.max_batch if svc.batcher else 1, "tokenizer_load_s": round(svc.load_s, 3)})
             elif path in ("/v1/models", "/models"):
                 self._send(200, {"object": "list", "data": [{"id": svc.name, "object": "model", "owned_by": "strata",
                                                              "arch": laya_kind.ARCH, "revision": svc.revision}]})
@@ -331,15 +401,16 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8096)
     ap.add_argument("--engines", type=int, default=1, help="引擎行程數；每個行程各用 --threads 條執行緒，權重以 mmap 共用")
     ap.add_argument("--engine-cpus", default=None, help="每個引擎綁的 CPU：auto 依實體核平分，或斜線分隔的清單，例如 0-5/6-11（組數須等於 --engines）")
+    ap.add_argument("--batch", type=int, default=1, help="每個引擎一次前向最多併幾題（BATCH）；1 為不併，見 Batcher")
     ap.add_argument("--name", default=None, help="對外的模型名稱，預設為檔名")
     a = ap.parse_args(argv)
     if not laya_kind.is_laya_exe(a.engine):
         print(f"[decide] {a.engine}: not a {laya_kind.EXE_PREFIX} executable", file=sys.stderr)
         return 2
     cpu_sets = parse_cpu_sets(a.engine_cpus, a.engines) if a.engine_cpus else None
-    svc = LayaService(a.model, a.engine, a.threads, a.name, a.engines, cpu_sets)
+    svc = LayaService(a.model, a.engine, a.threads, a.name, a.engines, cpu_sets, a.batch)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(svc))
-    print(f"[decide] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(svc.pool)} "
+    print(f"[decide] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(svc.pool)} batch {a.batch} "
           f"threads {a.threads} each tokenizer {svc.load_s:.1f} s", flush=True)
     try:
         srv.serve_forever()

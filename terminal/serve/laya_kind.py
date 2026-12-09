@@ -171,6 +171,11 @@ def score_line(qtype: int, markers: list[int], ids: list[int], dump: str | None 
     return f"SCORE {keys} {','.join(map(str, ids))}"
 
 
+def batch_segment(qtype: int, markers: list[int], ids: list[int]) -> str:
+    """引擎 BATCH 請求的一段：<qtype>:<markers>:<ids>（strata-laya 的協定說明）。"""
+    return f"{qtype}:{','.join(map(str, markers))}:{','.join(map(str, ids))}"
+
+
 def parse_reply(line: str) -> tuple[list[float], list[float], float]:
     if line.startswith("ERR"):
         raise RuntimeError("engine: " + line[3:].strip())

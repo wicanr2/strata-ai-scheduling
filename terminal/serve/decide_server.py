@@ -8,15 +8,17 @@ serve/server.py 的請求路徑圍繞生成協定（GEN／T／DONE、取樣、ch
     GET  /v1/models   OpenAI 式模型清單
     POST /v1/decide   {"state": <字串或 JSON>, "questions": {<qid>: {"type": "choice"|"score"|"noul", "instructions": ..., "criteria": ...}}}
                       回 {"model", "answers": {<qid>: ...}, "usage": {"input_tokens", "output_tokens": 0}, "timing": {...}}
-答案欄位見 serve/laya_kind.py。引擎一次處理一筆，多個題目依序送出。
+答案欄位見 serve/laya_kind.py。一個引擎行程一次處理一筆；--engines K 開 K 個行程，最多 K 筆請求同時處理，
+同一筆請求的多個題目在同一個引擎依序送出。timing.queue_ms 是等待閒置引擎的時間，total_ms 含等待。
 
 用法：
-    python -m serve.decide_server --engine <strata-laya> --model <laya.gguf> [--threads 8] [--host 127.0.0.1] [--port 8096]
+    python -m serve.decide_server --engine <strata-laya> --model <laya.gguf> [--threads 8] [--engines 1] [--engine-cpus auto|0-5/6-11] [--host 127.0.0.1] [--port 8096]
 只用標準函式庫（http.server），與 serve/server.py 相同。
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -38,14 +40,55 @@ from tools.sp_tokenizer import SpTokenizer  # noqa: E402
 MAX_BODY = 4 << 20
 
 
-class Engine:
-    """引擎子行程：stdin 送一行請求，stdout 讀一行回應。讀取放在背景執行緒，逾時不會卡住伺服器。"""
+def parse_cpu_sets(spec: str, k: int) -> list[set[int]] | None:
+    """--engine-cpus 的值轉成 k 組 CPU。
+    "auto"：把本行程可用的 CPU 依實體核平分成 k 組（SMT 兄弟核同組），沿用 --replicas 的 serve/cpu_affinity.py；
+            k 為 1、不是 Linux 或讀不到拓撲時回 None（不綁核）。
+    "0-5/6-11,20"：斜線分隔各引擎，逗號與連字號同 taskset 的 CPU 清單，組數必須是 k。"""
+    if spec == "auto":
+        if k < 2 or not hasattr(os, "sched_getaffinity"):
+            return None
+        from serve.cpu_affinity import partition_cpu_sets
+        try:
+            return [set(s) for s in partition_cpu_sets(k, set(os.sched_getaffinity(0)))]
+        except (ValueError, OSError) as e:
+            print(f"[engines] no separate CPU cores ({e})", file=sys.stderr, flush=True)
+            return None
+    out = []
+    for part in spec.split("/"):
+        cpus: set[int] = set()
+        for item in part.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            lo, _, hi = item.partition("-")
+            a, b = int(lo), int(hi or lo)
+            if a < 0 or b < a:
+                raise ValueError(f"bad CPU range {item!r}")
+            cpus.update(range(a, b + 1))
+        if not cpus:
+            raise ValueError(f"empty CPU set in {spec!r}")
+        out.append(cpus)
+    if len(out) != k:
+        raise ValueError(f"{len(out)} CPU set(s) for {k} engine(s)")
+    return out
 
-    def __init__(self, argv: list[str], ready_timeout: float = 120.0, reply_timeout: float = 60.0):
+
+class Engine:
+    """引擎子行程：stdin 送一行請求，stdout 讀一行回應。讀取放在背景執行緒，逾時不會卡住伺服器。
+    cpus 給定時，引擎行程與它之後建立的執行緒只跑在這組 CPU 上（與 serve/server.py 的 StrataEngine 相同，用 preexec_fn）。"""
+
+    def __init__(self, argv: list[str], ready_timeout: float = 120.0, reply_timeout: float = 60.0,
+                 cpus: set[int] | None = None):
         self.argv = argv
+        self.cpus = cpus
         self.reply_timeout = reply_timeout
         self.lock = threading.Lock()
-        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+        pin = {}
+        if cpus and hasattr(os, "sched_setaffinity"):
+            pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                  bufsize=1, **pin)
         self.lines: queue.Queue[str | None] = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
         self.info: dict = {}
@@ -108,8 +151,50 @@ class Engine:
                     self.p.kill()
 
 
+class Pool:
+    """一組可互換的工作者（引擎，或帶序列狀態的服務物件）。請求取一個閒置的，用完放回。
+    放回的先被取出（LIFO）：並行度低時一直用同一個，Needle 的前綴快取因此常保持在同一個引擎上。"""
+
+    def __init__(self, items: list):
+        if not items:
+            raise ValueError("pool needs at least one item")
+        self.items = list(items)
+        self.idle: queue.LifoQueue = queue.LifoQueue()
+        for it in reversed(self.items):
+            self.idle.put(it)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    @contextlib.contextmanager
+    def acquire(self):
+        it = self.idle.get()
+        try:
+            yield it
+        finally:
+            self.idle.put(it)
+
+
+def start_engines(argv: list[str], k: int, cpu_sets: list[set[int]] | None) -> list[Engine]:
+    """依序啟動 k 個相同的引擎；cpu_sets 給定時長度必須是 k。任何一個失敗就關掉已啟動的再拋出。"""
+    if k < 1:
+        raise ValueError(f"engines must be >= 1, got {k}")
+    if cpu_sets is not None and len(cpu_sets) != k:
+        raise ValueError(f"{len(cpu_sets)} CPU set(s) for {k} engine(s)")
+    out: list[Engine] = []
+    try:
+        for i in range(k):
+            out.append(Engine(argv, cpus=cpu_sets[i] if cpu_sets else None))
+    except Exception:
+        for e in out:
+            e.close()
+        raise
+    return out
+
+
 class LayaService:
-    def __init__(self, model: str, engine_exe: str, threads: int, name: str | None = None):
+    def __init__(self, model: str, engine_exe: str, threads: int, name: str | None = None,
+                 engines: int = 1, cpu_sets: list[set[int]] | None = None):
         t0 = time.monotonic()
         meta = GGUFFile(pathlib.Path(model)).metadata
         if meta.get("general.architecture") != laya_kind.ARCH:
@@ -131,9 +216,15 @@ class LayaService:
         self.revision = meta.get("laya.source.revision", "")
         self.name = name or pathlib.Path(model).stem
         self.load_s = time.monotonic() - t0
-        self.engine = Engine([engine_exe, "--serve", "--model", model, "--threads", str(threads)])
+        self.pool = Pool(start_engines([engine_exe, "--serve", "--model", model, "--threads", str(threads)], engines, cpu_sets))
+        self.engine = self.pool.items[0]  # /health 回報用；請求一律經 self.pool
         if self.engine.max_len < self.max_len:
+            self.close()
             raise RuntimeError(f"engine READY {self.engine.max_len} < laya.max_len {self.max_len}")
+
+    def close(self):
+        for e in self.pool.items:
+            e.close()
 
     def decide(self, body: dict) -> dict:
         if not isinstance(body, dict) or "questions" not in body:
@@ -143,6 +234,15 @@ class LayaService:
             raise laya_kind.BadRequest("\"questions\" must be a non-empty object qid -> question")
         state = body.get("state", "")
         dump = body.get("dump")
+        t_all = time.perf_counter()
+        with self.pool.acquire() as eng:
+            wait_ms = (time.perf_counter() - t_all) * 1000
+            out = self._decide(eng, qs, state, dump, body)
+        out["timing"]["queue_ms"] = round(wait_ms, 3)
+        out["timing"]["total_ms"] = round((time.perf_counter() - t_all) * 1000, 3)
+        return out
+
+    def _decide(self, eng: Engine, qs: dict, state, dump, body: dict) -> dict:
         answers, n_tok, tok_ms, eng_ms, fwd_ms = {}, 0, 0.0, 0.0, 0.0
         t_all = time.perf_counter()
         for qid, q in qs.items():
@@ -155,7 +255,7 @@ class LayaService:
                 raise laya_kind.BadRequest(f"question {qid!r}: {k - len(markers)} option(s) fall outside max_len")
             qt = laya_kind.QTYPES[iq["t"]]
             line = laya_kind.score_line(qt, markers, ids, f"{dump}.{qid}" if dump else None)
-            logits, act, ms = laya_kind.parse_reply(self.engine.request(line))
+            logits, act, ms = laya_kind.parse_reply(eng.request(line))
             t2 = time.perf_counter()
             temp = laya_kind.temperature_for(self.temperature, self.temp_by_options, qt, k)
             answers[qid] = laya_kind.make_answer(iq, logits, act, temp)
@@ -189,7 +289,8 @@ def make_handler(svc: LayaService):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send(200, {"status": "ok", "engine": svc.engine.info, "tokenizer_load_s": round(svc.load_s, 3)})
+                self._send(200, {"status": "ok", "engine": svc.engine.info, "engines": len(svc.pool),
+                                 "tokenizer_load_s": round(svc.load_s, 3)})
             elif path in ("/v1/models", "/models"):
                 self._send(200, {"object": "list", "data": [{"id": svc.name, "object": "model", "owned_by": "strata",
                                                              "arch": laya_kind.ARCH, "revision": svc.revision}]})
@@ -228,22 +329,25 @@ def main(argv=None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8096)
+    ap.add_argument("--engines", type=int, default=1, help="引擎行程數；每個行程各用 --threads 條執行緒，權重以 mmap 共用")
+    ap.add_argument("--engine-cpus", default=None, help="每個引擎綁的 CPU：auto 依實體核平分，或斜線分隔的清單，例如 0-5/6-11（組數須等於 --engines）")
     ap.add_argument("--name", default=None, help="對外的模型名稱，預設為檔名")
     a = ap.parse_args(argv)
     if not laya_kind.is_laya_exe(a.engine):
         print(f"[decide] {a.engine}: not a {laya_kind.EXE_PREFIX} executable", file=sys.stderr)
         return 2
-    svc = LayaService(a.model, a.engine, a.threads, a.name)
+    cpu_sets = parse_cpu_sets(a.engine_cpus, a.engines) if a.engine_cpus else None
+    svc = LayaService(a.model, a.engine, a.threads, a.name, a.engines, cpu_sets)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(svc))
-    print(f"[decide] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} threads {a.threads} "
-          f"tokenizer {svc.load_s:.1f} s", flush=True)
+    print(f"[decide] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(svc.pool)} "
+          f"threads {a.threads} each tokenizer {svc.load_s:.1f} s", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
-        svc.engine.close()
+        svc.close()
     return 0
 
 

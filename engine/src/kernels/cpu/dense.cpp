@@ -8,6 +8,10 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define SD_X86 1
@@ -48,7 +52,41 @@ bool spin_until(Pred pred) {
 
 }  // namespace
 
+// P4 實驗用（不提交）：STRATA_POOL_PIN=1 時第 i 條執行緒綁到行程可用 CPU 清單的第 i 個；STRATA_POOL_STATIC=1 時任務 t 固定給執行緒 t mod n
+namespace {
+bool env_on(const char* k) {
+    const char* e = std::getenv(k);
+    return e && *e && *e != '0';
+}
+bool pool_static() {
+    static const bool v = env_on("STRATA_POOL_STATIC");
+    return v;
+}
+std::vector<int> g_pin_cpus;
+void pin_self(int i) {
+#ifdef __linux__
+    if (g_pin_cpus.empty()) return;
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(g_pin_cpus[static_cast<size_t>(i) % g_pin_cpus.size()], &s);
+    pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+#else
+    (void)i;
+#endif
+}
+}  // namespace
+
 ThreadPool::ThreadPool(int threads) : threads_(std::max(1, threads)) {
+#ifdef __linux__
+    if (env_on("STRATA_POOL_PIN") && g_pin_cpus.empty()) {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        if (sched_getaffinity(0, sizeof s, &s) == 0)
+            for (int c = 0; c < CPU_SETSIZE; ++c)
+                if (CPU_ISSET(c, &s)) g_pin_cpus.push_back(c);
+        pin_self(0);
+    }
+#endif
     for (int i = 1; i < threads_; ++i) pool_.emplace_back([this, i] { worker(i); });
 }
 
@@ -64,6 +102,7 @@ ThreadPool::~ThreadPool() {
 
 void ThreadPool::worker(int id) {
     uint64_t seen = 0;
+    pin_self(id);
     for (;;) {
         auto fresh = [&] { return generation_.load(std::memory_order_acquire) != seen; };
         if (!spin_until(fresh)) {
@@ -74,7 +113,10 @@ void ThreadPool::worker(int id) {
         if (stop_.load(std::memory_order_relaxed)) return;
         const std::function<void(int, int)>* fn = fn_;
         const int n = n_;
-        for (int i; (i = next_.fetch_add(1)) < n;) (*fn)(i, id);
+        if (pool_static())
+            for (int i = id; i < n; i += threads_) (*fn)(i, id);
+        else
+            for (int i; (i = next_.fetch_add(1)) < n;) (*fn)(i, id);
         if (running_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> lk(mu_);
             done_.notify_one();
@@ -100,7 +142,10 @@ void ThreadPool::parallel_for(int n, const std::function<void(int, int)>& fn) {
         generation_.fetch_add(1, std::memory_order_release);
     }
     start_.notify_all();
-    for (int i; (i = next_.fetch_add(1)) < n;) fn(i, 0);
+    if (pool_static())
+        for (int i = 0; i < n; i += threads_) fn(i, 0);
+    else
+        for (int i; (i = next_.fetch_add(1)) < n;) fn(i, 0);
     auto done = [&] { return running_.load(std::memory_order_acquire) == 0; };
     if (!spin_until(done)) {
         std::unique_lock<std::mutex> lk(mu_);
@@ -968,10 +1013,14 @@ void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t 
     // 每個任務自己打包要用的 B panel（K×16），打包完就在 L1／L2 裡用掉，不把整個 W 展開成 FP32 寫回記憶體；
     // M 切成 tm 塊時同一個 panel 會打包 tm 次，來源是 L3 裡的原始權重。
     // add 時乘積先在任務自己的 6×16 區塊緩衝累加，K 全部做完才加進 C（與先算進暫存陣列再加的結果逐位元相同）。
-    int MB = std::max(1, std::min(nmb, (1 << 20) / (6 * K * 4))), PB = 8;
+    // P4 實驗用（不提交）：STRATA_GEMM_PB 起始 PB、STRATA_GEMM_TPT 每條執行緒的任務數下限、STRATA_GEMM_AKB A 區塊上限（KB）
+    static const int pb0 = std::getenv("STRATA_GEMM_PB") ? std::atoi(std::getenv("STRATA_GEMM_PB")) : 8;
+    static const int tpt = std::getenv("STRATA_GEMM_TPT") ? std::atoi(std::getenv("STRATA_GEMM_TPT")) : 4;
+    static const int akb = std::getenv("STRATA_GEMM_AKB") ? std::atoi(std::getenv("STRATA_GEMM_AKB")) : 1024;
+    int MB = std::max(1, std::min(nmb, (akb << 10) / (6 * K * 4))), PB = pb0;
     auto ntask = [&] { return ((nmb + MB - 1) / MB) * ((np + PB - 1) / PB); };
-    while (ntask() < 4 * pool.size() && PB > 1) PB /= 2;
-    while (ntask() < 4 * pool.size() && MB > 1) MB = (MB + 1) / 2;
+    while (ntask() < tpt * pool.size() && PB > 1) PB /= 2;
+    while (ntask() < tpt * pool.size() && MB > 1) MB = (MB + 1) / 2;
     const int tm = (nmb + MB - 1) / MB, tn = (np + PB - 1) / PB;
     static thread_local std::vector<float> Ap;
     Ap.resize(static_cast<size_t>(nmb) * K * 6);
@@ -989,6 +1038,17 @@ void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t 
         for (int p = p0; p < p1; ++p) {
             const int n0 = p * kNR, nc = std::min(kNR, N - n0);
             pack_panel(W, n0, nc, K, lb.data());
+            // P4 實驗用（不提交）：STRATA_GEMM_PF=1 時，把同一任務下一個 panel 的權重列分散在本 panel 的 kern 呼叫之間預取到 L2
+            static const bool pf = env_on("STRATA_GEMM_PF");
+            const char* nb = nullptr;
+            size_t es = W.type == WType::F32 ? 4 : 2, lpr = 0, lines = 0, li = 0, per = 0;
+            if (pf && p + 1 < p1 && W.type != WType::CQ) {
+                nb = static_cast<const char*>(W.p) + static_cast<size_t>(p + 1) * kNR * W.ld * es;
+                lpr = (static_cast<size_t>(K) * es + 63) / 64;
+                lines = static_cast<size_t>(std::min(kNR, N - (p + 1) * kNR)) * lpr;
+                const size_t calls = static_cast<size_t>((K + kKB - 1) / kKB) * (mb1 - mb0);
+                per = (lines + calls - 1) / calls;
+            }
             for (int k0 = 0; k0 < K; k0 += kKB) {
                 const int kc = std::min(kKB, K - k0);
                 for (int mb = mb0; mb < mb1; ++mb) {
@@ -996,6 +1056,8 @@ void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t 
                     float* dst = add ? tb.data() + static_cast<size_t>(mb - mb0) * 6 * kNR : C + static_cast<size_t>(mb) * 6 * ldc + n0;
                     kern6x16(kc, ap + static_cast<size_t>(mb) * K * 6 + static_cast<size_t>(k0) * 6, lb.data() + static_cast<size_t>(k0) * kNR, kNR, dst,
                              add ? kNR : ldc, add ? 6 : mr, nc, k0 > 0, k0 == 0 && bias ? bias + n0 : nullptr);
+                    for (size_t q = 0; q < per && li < lines; ++q, ++li)
+                        _mm_prefetch(nb + (li / lpr) * W.ld * es + (li % lpr) * 64, _MM_HINT_T1);
                 }
             }
             if (add)

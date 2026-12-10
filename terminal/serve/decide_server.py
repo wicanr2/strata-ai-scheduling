@@ -41,6 +41,14 @@ from tools.sp_tokenizer import SpTokenizer  # noqa: E402
 MAX_BODY = 4 << 20
 
 
+class BacklogServer(ThreadingHTTPServer):
+    """listen 佇列加深的 ThreadingHTTPServer，決策、Needle 3、Gemma 4 三個伺服器共用。socketserver 預設的佇列是 5：
+    16 個客戶端各自連線送請求時，溢出的連線由核心以 SYN cookie 接下，伺服器收到 ACK 時佇列仍滿就丟掉，客戶端最後收到
+    connection reset（ada 上 Needle 3 的多引擎量測，每 139 筆有 0 到 3 筆）。請求改在伺服器裡排隊。
+    做法與預設值同上游 serve/server_parts/http_api.py 的 Server，STRATA_HTTP_BACKLOG 覆寫。"""
+    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+
+
 def parse_cpu_sets(spec: str, k: int) -> list[set[int]] | None:
     """--engine-cpus 的值轉成 k 組 CPU。
     "auto"：把本行程可用的 CPU 依實體核平分成 k 組（SMT 兄弟核同組），沿用 --replicas 的 serve/cpu_affinity.py；
@@ -409,7 +417,7 @@ def main(argv=None) -> int:
         return 2
     cpu_sets = parse_cpu_sets(a.engine_cpus, a.engines) if a.engine_cpus else None
     svc = LayaService(a.model, a.engine, a.threads, a.name, a.engines, cpu_sets, a.batch)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(svc))
+    srv = BacklogServer((a.host, a.port), make_handler(svc))
     print(f"[decide] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(svc.pool)} batch {a.batch} "
           f"threads {a.threads} each tokenizer {svc.load_s:.1f} s", flush=True)
     try:

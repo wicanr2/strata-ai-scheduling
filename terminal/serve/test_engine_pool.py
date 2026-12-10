@@ -1,4 +1,4 @@
-"""多引擎行程（decide_server 的 Engine、Pool、start_engines、parse_cpu_sets 與 needle_server 的 spawn）的單元測試。
+"""多引擎行程（decide_server 的 Engine、Pool、start_engines、parse_cpu_sets、BacklogServer 與 needle_server 的 spawn）的單元測試。
 
 用一個假引擎（標準函式庫的 Python 腳本）代替 strata-laya／strata-needle：
 啟動時印 INFO 與 READY，每行請求回一行 "R pid=<pid> cpus=<親和性> <原請求>"；請求是 "SLEEP s" 時先睡 s 秒。
@@ -265,6 +265,52 @@ class EnginePoolTest(unittest.TestCase):
                 w.engine.close()
         finally:
             svc.engine.close()
+
+    def test_backlog_server_burst(self):
+        """一次 60 條連線全部有回應，佇列至少 64。本機容器實測：佇列 5 時 60 筆要 3.9 到 11.1 s（溢出的 SYN 被丟掉，客戶端
+        1 s 後重送），256 時 0.5 到 0.6 s；ada 上溢出的連線改走 SYN cookie 時會被重設。時間不做斷言，避免負載高時誤判。"""
+        import http.client
+        from http.server import BaseHTTPRequestHandler
+        self.assertGreaterEqual(D.BacklogServer.request_queue_size, 64)
+        one_at_a_time = threading.Lock()
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with one_at_a_time:
+                    time.sleep(0.002)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = D.BacklogServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port, n = srv.server_address[1], 60
+        go, ok, errs = threading.Barrier(n), [], []
+
+        def one():
+            go.wait()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                c.request("GET", "/")
+                ok.append(c.getresponse().read())
+                c.close()
+            except OSError as e:
+                errs.append(repr(e))
+        ts = [threading.Thread(target=one) for _ in range(n)]
+        try:
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(errs, [])
+        self.assertEqual(ok, [b"ok"] * n)
 
 
 if __name__ == "__main__":

@@ -52,14 +52,14 @@ import tempfile
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 _HERE = pathlib.Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
 from serve import gemma4_kind as gk  # noqa: E402
-from serve.decide_server import Engine  # noqa: E402
+from serve.decide_server import BacklogServer, Engine  # noqa: E402
 from tools.sp_tokenizer import SpTokenizer  # noqa: E402
 
 MAX_BODY = 8 << 20
@@ -814,7 +814,7 @@ def main(argv=None) -> int:
         print(f"[gemma4] {a.engine}: not a {gk.EXE_PREFIX} executable", file=sys.stderr)
         return 2
     svc = Gemma4Service(a)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(svc))
+    srv = BacklogServer((a.host, a.port), make_handler(svc))
     print(f"[gemma4] {svc.name} (+{len(svc.loras)} LoRA) on http://{a.host}:{a.port} seqs {len(svc.slots)} ctx {svc.engine.max_len} "
           f"tokenizer {svc.load_s:.2f} s work {svc.work}", flush=True)
     try:

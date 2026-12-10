@@ -35,14 +35,14 @@ import math
 import pathlib
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 _HERE = pathlib.Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
 from serve import needle_kind  # noqa: E402
-from serve.decide_server import Engine, Pool, parse_cpu_sets  # noqa: E402
+from serve.decide_server import BacklogServer, Engine, Pool, parse_cpu_sets  # noqa: E402
 from tools.needle_tokenizer import NeedleTokenizer  # noqa: E402
 
 MAX_BODY = 4 << 20
@@ -273,7 +273,7 @@ def main(argv=None) -> int:
             w.engine.close()
         raise
     pool = Pool(workers)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(pool))
+    srv = BacklogServer((a.host, a.port), make_handler(pool))
     print(f"[needle] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(pool)} "
           f"threads {a.threads} each tokenizer {svc.load_s:.2f} s", flush=True)
     try:

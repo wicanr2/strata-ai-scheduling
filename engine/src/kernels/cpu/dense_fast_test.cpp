@@ -1,4 +1,5 @@
 // 打包 GEMM 與分塊注意力（dense.cpp）的單元測試。
+//   attention_causal 的 prefill（Tq > 1）：與原本逐查詢的寫法逐位元相同（含滑動視窗、GQA、Dv 非 64 的倍數）。
 //   gemm：每個輸出元素應等於「從 bias 起、沿 k 依序 fmaf」的結果，逐位元相同（F32、F16、BF16 權重，邊界大小）。
 //   CQ 權重：與 double 精度比，相對誤差 ≤ 1e-5（M ≤ 4 的 GEMV 與 M = 5 的 panel 路徑）。
 //   gemm_multi：與逐個 gemm 逐位元相同。
@@ -15,6 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <immintrin.h>
+#include <limits>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -267,6 +270,59 @@ void check_decode(ThreadPool& pool, std::mt19937& rng, int p0, int window) {
     fails += !ok;
 }
 
+// attention_causal 的 prefill（Tq > 1）：與原本逐查詢的寫法逐位元相同。參考照搬 dense.cpp 原本的運算：
+// dot_avx2（lane 依序 FMA、固定順序相加）乘 scale、std::max、std::exp、double 累加、std::fill 0 後逐 j 的 axpy_avx2。
+__attribute__((target("avx2,fma"))) float ref_dot_avx2(const float* a, const float* b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    alignas(32) float t[8];
+    _mm256_store_ps(t, acc);
+    return ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+}
+
+__attribute__((target("avx2,fma"))) void ref_axpy_avx2(float a, const float* x, float* y, int n) {
+    const __m256 va = _mm256_set1_ps(a);
+    for (int i = 0; i + 8 <= n; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+}
+
+void check_prefill(ThreadPool& pool, std::mt19937& rng, int Tq, int p0, int Hq, int Hkv, int Dqk, int Dv, int window) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int N = p0 + Tq, group = Hq / Hkv;
+    const int64_t ld_q = static_cast<int64_t>(Hq) * Dqk + 3, ld_k = static_cast<int64_t>(Hkv) * Dqk + 5, ld_v = static_cast<int64_t>(Hkv) * Dv + 1,
+                  ld_o = static_cast<int64_t>(Hq) * Dv + 2;  // 列距故意不等於寬度
+    std::vector<float> q(static_cast<size_t>(Tq) * ld_q), k(static_cast<size_t>(N) * ld_k), v(static_cast<size_t>(N) * ld_v);
+    std::vector<float> out(static_cast<size_t>(Tq) * ld_o, 7.0f), ref(out);
+    for (auto& x : q) x = nd(rng);
+    for (auto& x : k) x = nd(rng);
+    for (auto& x : v) x = nd(rng);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(Dqk));
+    attention_causal(pool, q.data(), ld_q, k.data(), ld_k, v.data(), ld_v, out.data(), ld_o, Tq, p0, Hq, Hkv, Dqk, Dv, window, scale);
+    std::vector<float> sc(static_cast<size_t>(N));
+    for (int h = 0; h < Hq; ++h)
+        for (int i = 0; i < Tq; ++i) {
+            const int hk = h / group, pos = p0 + i, lo = window > 0 ? std::max(0, pos - window + 1) : 0;
+            const float* qi = q.data() + static_cast<size_t>(i) * ld_q + static_cast<size_t>(h) * Dqk;
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int j = lo; j <= pos; ++j) {
+                sc[j] = ref_dot_avx2(qi, k.data() + static_cast<size_t>(j) * ld_k + static_cast<size_t>(hk) * Dqk, Dqk) * scale;
+                mx = std::max(mx, sc[j]);
+            }
+            double sum = 0;
+            for (int j = lo; j <= pos; ++j) {
+                sc[j] = std::exp(sc[j] - mx);
+                sum += sc[j];
+            }
+            const float inv = static_cast<float>(1.0 / sum);
+            float* oi = ref.data() + static_cast<size_t>(i) * ld_o + static_cast<size_t>(h) * Dv;
+            std::fill(oi, oi + Dv, 0.0f);
+            for (int j = lo; j <= pos; ++j) ref_axpy_avx2(sc[j] * inv, v.data() + static_cast<size_t>(j) * ld_v + static_cast<size_t>(hk) * Dv, oi, Dv);
+        }
+    const bool ok = std::memcmp(out.data(), ref.data(), sizeof(float) * out.size()) == 0;
+    std::printf("attention prefill Tq=%3d p0=%4d Hq=%2d Hkv=%d Dqk=%2d Dv=%3d window=%3d: %s\n", Tq, p0, Hq, Hkv, Dqk, Dv, window, ok ? "ok (bitwise)" : "FAIL");
+    fails += !ok;
+}
+
 // hadamard_groups：與純量的 Sylvester 蝶形逐位元相同
 void check_hadamard(std::mt19937& rng, int n, int group) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -365,6 +421,9 @@ int main(int argc, char** argv) {
     check_hadamard(rng, 12, 4);
     for (int p0 : {0, 7, 63, 64, 430, 1500})
         for (int window : {0, 1024}) check_decode(pool, rng, p0, window);
+    for (auto [Tq, p0, Hq, Hkv, Dqk, Dv, window] : {std::tuple{2, 0, 12, 2, 48, 64, 0}, {37, 0, 12, 2, 48, 64, 0}, {29, 513, 12, 2, 48, 64, 1024},
+                                                    {200, 451, 12, 2, 48, 64, 0}, {64, 900, 12, 2, 48, 64, 256}, {9, 3, 4, 4, 16, 24, 5}, {40, 10, 6, 3, 8, 136, 0}})
+        check_prefill(pool, rng, Tq, p0, Hq, Hkv, Dqk, Dv, window);
     for (int M : {1, 3, 5}) {
         check_multi(pool, rng, M, 768, {{2, 576}, {2, 96}, {2, 128}, {4, 768}});
         check_multi(pool, rng, M, 3072, {{2, 4}, {2, 4}, {2, 16}});

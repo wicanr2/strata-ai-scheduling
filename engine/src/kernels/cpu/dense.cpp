@@ -1291,6 +1291,99 @@ void attention_decode(ThreadPool& pool, const float* q, const float* k, int64_t 
         for (int d = 0; d < Dv; ++d) o[d] *= inv;
     }
 }
+
+// prefill（Tq > 1）：結果與 attention_causal 原本逐查詢的寫法逐位元相同，只改資料的走法（P4，docs/31）。
+// 1. QKᵀ：每個鍵值頭的 K 先轉置成 KT[d][j]（j 補到 8 的倍數、補的欄為 0），一次算 8 個鍵。
+//    dot_avx2 的 lane l 依序累加 d = l, l+8, …（第一次是與 0 的 FMA），最後以 ((t0+t1)+(t2+t3))+((t4+t5)+(t6+t7)) 相加；
+//    這裡 p_l 的第 jj 格就是第 jj 個鍵的 t_l，FMA 與加法都照同樣的順序，再乘 scale。
+// 2. 最大值、exp 與 double 累加照原本的純量寫法與順序。
+// 3. P·V：輸出每 8 個 float 一個累加器、留在暫存器，每個 lane 依 j 的順序做 FMA，與 std::fill 0 後逐 j 呼叫 axpy_avx2 相同。
+SD_AVX2 void causal_prefill_row(const float* qi, const float* kt, int64_t Lp, const float* v, int64_t ld_v, int lo, int pos, int Dqk, int Dv, float scale,
+                                float* sc, float* oi) {
+    const __m256 vs = _mm256_set1_ps(scale);
+    for (int jb = lo & ~7; jb <= pos; jb += 8) {
+        __m256 p0 = _mm256_setzero_ps(), p1 = p0, p2 = p0, p3 = p0, p4 = p0, p5 = p0, p6 = p0, p7 = p0;
+        for (int m = 0; m < Dqk; m += 8) {
+            const float* r = kt + static_cast<size_t>(m) * Lp + jb;
+            const float* a = qi + m;
+            p0 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 0), _mm256_loadu_ps(r), p0);
+            p1 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 1), _mm256_loadu_ps(r + Lp), p1);
+            p2 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 2), _mm256_loadu_ps(r + 2 * Lp), p2);
+            p3 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 3), _mm256_loadu_ps(r + 3 * Lp), p3);
+            p4 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 4), _mm256_loadu_ps(r + 4 * Lp), p4);
+            p5 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 5), _mm256_loadu_ps(r + 5 * Lp), p5);
+            p6 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 6), _mm256_loadu_ps(r + 6 * Lp), p6);
+            p7 = _mm256_fmadd_ps(_mm256_broadcast_ss(a + 7), _mm256_loadu_ps(r + 7 * Lp), p7);
+        }
+        const __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)), _mm256_add_ps(_mm256_add_ps(p4, p5), _mm256_add_ps(p6, p7)));
+        _mm256_storeu_ps(sc + jb, _mm256_mul_ps(s, vs));
+    }
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int j = lo; j <= pos; ++j) mx = std::max(mx, sc[j]);
+    double sum = 0;
+    for (int j = lo; j <= pos; ++j) {
+        sc[j] = std::exp(sc[j] - mx);
+        sum += sc[j];
+    }
+    const float inv = static_cast<float>(1.0 / sum);
+    int d0 = 0;
+    for (; d0 + 64 <= Dv; d0 += 64) {
+        __m256 o0 = _mm256_setzero_ps(), o1 = o0, o2 = o0, o3 = o0, o4 = o0, o5 = o0, o6 = o0, o7 = o0;
+        for (int j = lo; j <= pos; ++j) {
+            const __m256 a = _mm256_set1_ps(sc[j] * inv);
+            const float* x = v + static_cast<size_t>(j) * ld_v + d0;
+            o0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x), o0);
+            o1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 8), o1);
+            o2 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 16), o2);
+            o3 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 24), o3);
+            o4 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 32), o4);
+            o5 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 40), o5);
+            o6 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 48), o6);
+            o7 = _mm256_fmadd_ps(a, _mm256_loadu_ps(x + 56), o7);
+        }
+        float* o = oi + d0;
+        _mm256_storeu_ps(o, o0), _mm256_storeu_ps(o + 8, o1), _mm256_storeu_ps(o + 16, o2), _mm256_storeu_ps(o + 24, o3);
+        _mm256_storeu_ps(o + 32, o4), _mm256_storeu_ps(o + 40, o5), _mm256_storeu_ps(o + 48, o6), _mm256_storeu_ps(o + 56, o7);
+    }
+    for (; d0 < Dv; d0 += 8) {
+        __m256 o = _mm256_setzero_ps();
+        for (int j = lo; j <= pos; ++j) o = _mm256_fmadd_ps(_mm256_set1_ps(sc[j] * inv), _mm256_loadu_ps(v + static_cast<size_t>(j) * ld_v + d0), o);
+        _mm256_storeu_ps(oi + d0, o);
+    }
+}
+
+void attention_causal_prefill(ThreadPool& pool, const float* q, int64_t ld_q, const float* k, int64_t ld_k, const float* v, int64_t ld_v, float* out,
+                              int64_t ld_out, int Tq, int p0, int Hq, int Hkv, int Dqk, int Dv, int window, float scale) {
+    constexpr int QB = 8, JB = 64;
+    const int L = p0 + Tq, Lp = (L + 7) / 8 * 8, njb = (Lp + JB - 1) / JB;
+    static thread_local std::vector<float> KT;
+    KT.resize(static_cast<size_t>(Hkv) * Dqk * Lp);
+    float* const ktall = KT.data();  // thread_local 只在呼叫端執行緒有效，工作執行緒經由這個指標存取
+    pool.parallel_for(Hkv * njb, [&](int task, int) {
+        const int hk = task / njb, j0 = (task % njb) * JB, j1 = std::min(Lp, j0 + JB);
+        float* kt = ktall + static_cast<size_t>(hk) * Dqk * Lp;
+        for (int j = j0; j < j1; ++j) {
+            if (j < L) {
+                const float* kj = k + static_cast<size_t>(j) * ld_k + static_cast<size_t>(hk) * Dqk;
+                for (int d = 0; d < Dqk; ++d) kt[static_cast<size_t>(d) * Lp + j] = kj[d];
+            } else {
+                for (int d = 0; d < Dqk; ++d) kt[static_cast<size_t>(d) * Lp + j] = 0.0f;
+            }
+        }
+    });
+    const int group = Hq / Hkv, nqb = (Tq + QB - 1) / QB;
+    pool.parallel_for(Hq * nqb, [&](int task, int) {
+        const int h = task / nqb, qb = task % nqb, hk = h / group;
+        const float* kt = ktall + static_cast<size_t>(hk) * Dqk * Lp;
+        thread_local std::vector<float> sc;
+        sc.resize(static_cast<size_t>(Lp));
+        for (int i = qb * QB; i < std::min(Tq, qb * QB + QB); ++i) {
+            const int pos = p0 + i, lo = window > 0 ? std::max(0, pos - window + 1) : 0;
+            causal_prefill_row(q + static_cast<size_t>(i) * ld_q + static_cast<size_t>(h) * Dqk, kt, Lp, v + static_cast<size_t>(hk) * Dv, ld_v, lo, pos, Dqk, Dv,
+                               scale, sc.data(), out + static_cast<size_t>(i) * ld_out + static_cast<size_t>(h) * Dv);
+        }
+    });
+}
 }  // namespace
 #endif
 
@@ -1302,6 +1395,10 @@ void attention_causal(ThreadPool& pool, const float* q, int64_t ld_q, const floa
 #ifdef SD_X86
     if (Tq == 1 && avx && Dqk % 8 == 0 && Dv % 8 == 0 && !use_ref()) {
         attention_decode(pool, q, k, ld_k, v, ld_v, out, p0, Hq, Hkv, Dqk, Dv, window, scale);
+        return;
+    }
+    if (Tq > 1 && avx && Dqk % 8 == 0 && Dv % 8 == 0 && !use_ref()) {
+        attention_causal_prefill(pool, q, ld_q, k, ld_k, v, ld_v, out, ld_out, Tq, p0, Hq, Hkv, Dqk, Dv, window, scale);
         return;
     }
 #endif

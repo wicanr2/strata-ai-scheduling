@@ -6,6 +6,8 @@ top-K（grammar_top，預設 64），選第一個合法 token。top-K 依 logit 
 top-K 裡沒有合法 token 時，TRUNC 退回一個位置、重餵同一個 token 取整個詞表，再選第一個合法者，整個詞表都不合法才不限制。
 連續請求的工具清單相同時，prompt 前綴相同，引擎以 TRUNC 截回共同前綴，只餵新的部分。
 --engines K 開 K 個引擎行程，各有自己的序列與前綴快取，最多 K 筆請求同時解碼。
+--seqs S（S > 1）讓每個引擎行程持有 S 條序列，各是一個工作者、各有前綴快取；同一個引擎的指令經 StepBatcher，
+同時在解碼的序列每一步合成一個 BATCH 前向（docs/31 §4 P3）。
 
 端點：
     GET  /health         {"status": "ok", "engine": INFO 行的欄位}
@@ -23,7 +25,7 @@ top-K 裡沒有合法 token 時，TRUNC 退回一個位置、重餵同一個 tok
                          timing.queue_ms 是等待閒置引擎的時間，不含在 total_ms 裡
 
 用法：
-    python -m serve.needle_server --engine <strata-needle> --model <needle3.cact> [--threads 4] [--engines 1] [--engine-cpus auto|0-5/6-11] [--host 127.0.0.1] [--port 8097]
+    python -m serve.needle_server --engine <strata-needle> --model <needle3.cact> [--threads 4] [--engines 1] [--seqs 1] [--engine-cpus auto|0-5/6-11] [--host 127.0.0.1] [--port 8097]
 只用標準函式庫。尚未實作：grounding gate、工具名正規化（3.2.0 閉源引擎的行為）。
 """
 from __future__ import annotations
@@ -34,6 +36,7 @@ import json
 import math
 import pathlib
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler
 
@@ -48,11 +51,131 @@ from tools.needle_tokenizer import NeedleTokenizer  # noqa: E402
 MAX_BODY = 4 << 20
 
 
+def with_seq(line: str, seq: int) -> str:
+    """在指令名稱後面加 seq=S："TRUNC 5" → "TRUNC seq=3 5"。"""
+    cmd, _, rest = line.partition(" ")
+    return f"{cmd} seq={seq}" + (" " + rest if rest else "")
+
+
+def batch_segment(line: str, seq: int) -> str:
+    """FEED [top=K] <ids> → BATCH 的一段 "<S>/<K>:<ids>"。"""
+    parts = line.split()
+    top = 1
+    for p in parts[1:-1]:
+        k, _, v = p.partition("=")
+        if k != "top":
+            raise ValueError(f"cannot batch {line!r}")
+        top = int(v)
+    return f"{seq}/{top}:{parts[-1]}"
+
+
+class StepBatcher:
+    """--seqs S（S > 1）：一個引擎行程裡 S 條序列共用的指令批次器（docs/31 §4 P3）。
+    每條序列一次只有一個指令在等：處理請求的執行緒送出後等回應。沒有進行中的一輪時，送出指令的執行緒自己執行這一輪：
+    取走佇列裡全部的指令，TRUNC、RESET、CONF 逐筆送；FEED 只有一筆時照舊送 FEED，兩筆以上合成一個 BATCH。
+    一輪進行中送來的指令等下一輪，不為湊批等待。做法同 llama.cpp tools/server 的 update_slots：每一輪合併當時待處理的請求。
+    引擎對 BATCH 回 ERR 時改成逐筆 FEED，只有出錯的那一筆失敗。"""
+
+    class Job:
+        __slots__ = ("seq", "line", "reply", "err", "done")
+
+        def __init__(self, seq: int, line: str):
+            self.seq, self.line, self.reply, self.err, self.done = seq, line, None, None, False
+
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.cv = threading.Condition()
+        self.pending: list[StepBatcher.Job] = []
+        self.busy = False
+        self.rounds = 0   # 執行過的輪數
+        self.batched = 0  # 其中送 BATCH 的輪數
+
+    def submit(self, seq: int, line: str) -> str:
+        job = StepBatcher.Job(seq, line)
+        lead = False
+        with self.cv:
+            self.pending.append(job)
+            while self.busy and not job.done:
+                self.cv.wait()
+            if not job.done:
+                jobs, self.pending = self.pending, []
+                self.busy = lead = True
+        if lead:
+            try:
+                self._run(jobs)
+            finally:
+                with self.cv:
+                    self.busy = False
+                    self.cv.notify_all()
+        if job.err is not None:
+            raise job.err
+        return job.reply
+
+    def _run(self, jobs: list) -> None:
+        feeds = [j for j in jobs if j.line.startswith("FEED ") and " dump=" not in j.line]
+        others = [j for j in jobs if j not in feeds]
+        self.rounds += 1
+        try:
+            for j in others:
+                j.reply = self.engine.request(with_seq(j.line, j.seq))
+            if len(feeds) == 1:
+                feeds[0].reply = self.engine.request(with_seq(feeds[0].line, feeds[0].seq))
+            elif feeds:
+                self.batched += 1
+                replies = self.engine.request_lines("BATCH " + " ".join(batch_segment(j.line, j.seq) for j in feeds), len(feeds))
+                if replies[0].startswith("ERR"):
+                    replies = [self.engine.request(with_seq(j.line, j.seq)) for j in feeds]
+                for j, r in zip(feeds, replies):
+                    j.reply = r
+        except Exception as e:  # 引擎結束或逾時：這一輪還沒有回應的指令都失敗
+            for j in jobs:
+                if j.reply is None:
+                    j.err = e if isinstance(e, RuntimeError) else RuntimeError(str(e))
+        finally:
+            for j in jobs:
+                j.done = True
+
+
+class SeqEngine:
+    """引擎行程裡的一條序列，介面同 Engine（request、info、max_len、argv、close）；指令經 StepBatcher 加上 seq=。"""
+
+    def __init__(self, batcher: StepBatcher, seq: int):
+        self.batcher, self.seq = batcher, seq
+
+    @property
+    def info(self) -> dict:
+        return self.batcher.engine.info
+
+    @property
+    def max_len(self) -> int:
+        return self.batcher.engine.max_len
+
+    @property
+    def argv(self) -> list[str]:
+        return self.batcher.engine.argv
+
+    def request(self, line: str) -> str:
+        return self.batcher.submit(self.seq, line)
+
+    def close(self):
+        self.batcher.engine.close()
+
+
+def wrap_engine(e: Engine) -> "Engine | SeqEngine":
+    """INFO 的 seqs 大於 1 時，回傳第 0 條序列的 SeqEngine（共用一個新的 StepBatcher），否則回傳原本的 Engine。"""
+    return SeqEngine(StepBatcher(e), 0) if int(e.info.get("seqs", "1")) > 1 else e
+
+
+def engine_process(e) -> Engine:
+    return e.batcher.engine if isinstance(e, SeqEngine) else e
+
+
 class NeedleService:
     """一個引擎與它持有的序列（cur）。spawn() 再開一個引擎，分詞器與設定共用、序列狀態各自獨立，
     所以同一個物件一次只能處理一筆請求；多筆並行由伺服器的 Pool 分配不同的物件。"""
 
-    def __init__(self, model: str, engine_exe: str, threads: int, name: str | None = None, cpus: set[int] | None = None):
+    def __init__(self, model: str, engine_exe: str, threads: int, name: str | None = None, cpus: set[int] | None = None,
+                 seqs: int = 1):
         t0 = time.monotonic()
         self.tok = NeedleTokenizer.from_cact(model)
         self.im_end = self.tok.token_id(needle_kind.IM_END)
@@ -64,7 +187,8 @@ class NeedleService:
         self.tok_bytes = needle_kind.token_byte_table(self.tok)
         self.name = name or pathlib.Path(model).stem
         self.load_s = time.monotonic() - t0
-        self.engine = Engine([engine_exe, "--serve", "--model", model, "--threads", str(threads)], cpus=cpus)
+        argv = [engine_exe, "--serve", "--model", model, "--threads", str(threads)] + (["--seqs", str(seqs)] if seqs > 1 else [])
+        self.engine = wrap_engine(Engine(argv, cpus=cpus))
         if self.engine.info.get("arch") != needle_kind.ARCH:
             self.engine.close()
             raise RuntimeError(f"engine arch {self.engine.info.get('arch')!r}, expected {needle_kind.ARCH}")
@@ -75,12 +199,24 @@ class NeedleService:
     def spawn(self, cpus: set[int] | None = None) -> "NeedleService":
         """同一個模型、同樣參數再開一個引擎（cpus 可不同）。新引擎的 INFO 與 READY 長度必須與原本的相同，否則不收。"""
         w = copy.copy(self)
-        w.engine = Engine(self.engine.argv, cpus=cpus)
+        w.engine = wrap_engine(Engine(self.engine.argv, cpus=cpus))
         if w.engine.info != self.engine.info or w.engine.max_len != self.engine.max_len:
             w.engine.close()
             raise RuntimeError(f"engine INFO differs: {w.engine.info} vs {self.engine.info}")
         w.cur = []
         return w
+
+    def views(self) -> list["NeedleService"]:
+        """這個引擎的每條序列各一個服務物件（自己是第 0 條）：分詞器與設定共用，序列狀態（cur）各自獨立。"""
+        if not isinstance(self.engine, SeqEngine):
+            return [self]
+        out = [self]
+        for i in range(1, int(self.engine.info.get("seqs", "1"))):
+            w = copy.copy(self)
+            w.engine = SeqEngine(self.engine.batcher, i)
+            w.cur = []
+            out.append(w)
+        return out
 
     def _feed_top(self, ids, top: int = 1):
         n, tops, ms, lse = needle_kind.parse_reply(self.engine.request(needle_kind.feed_line(ids, top)))
@@ -207,7 +343,12 @@ def make_handler(svc: "NeedleService | Pool"):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send(200, {"status": "ok", "engine": svc.engine.info, "engines": len(pool),
+                procs = {id(engine_process(w.engine)): engine_process(w.engine) for w in pool.items}
+                batchers = {id(w.engine.batcher): w.engine.batcher for w in pool.items if isinstance(w.engine, SeqEngine)}
+                self._send(200, {"status": "ok", "engine": svc.engine.info, "engines": len(procs), "workers": len(pool),
+                                 "seqs": int(svc.engine.info.get("seqs", "1")),
+                                 "batch_rounds": sum(b.rounds for b in batchers.values()),
+                                 "batched_rounds": sum(b.batched for b in batchers.values()),
                                  "tokenizer_load_s": round(svc.load_s, 3)})
             elif path in ("/v1/models", "/models"):
                 self._send(200, {"object": "list", "data": [{"id": svc.name, "object": "model", "owned_by": "strata",
@@ -253,29 +394,30 @@ def main(argv=None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--engines", type=int, default=1, help="引擎行程數；每個行程各用 --threads 條執行緒、各有一條序列，權重以 mmap 共用")
+    ap.add_argument("--seqs", type=int, default=1, help="每個引擎行程的序列數；大於 1 時同時解碼的序列每一步合成一個 BATCH（docs/31 §4 P3）")
     ap.add_argument("--engine-cpus", default=None, help="每個引擎綁的 CPU：auto 依實體核平分，或斜線分隔的清單，例如 0-5/6-11（組數須等於 --engines）")
     ap.add_argument("--name", default=None, help="對外的模型名稱，預設為檔名")
     a = ap.parse_args(argv)
     if not needle_kind.is_needle_exe(a.engine):
         print(f"[needle] {a.engine}: not a {needle_kind.EXE_PREFIX} executable", file=sys.stderr)
         return 2
-    if a.engines < 1:
-        print("[needle] --engines must be >= 1", file=sys.stderr)
+    if a.engines < 1 or a.seqs < 1:
+        print("[needle] --engines and --seqs must be >= 1", file=sys.stderr)
         return 2
     cpu_sets = parse_cpu_sets(a.engine_cpus, a.engines) if a.engine_cpus else None
-    svc = NeedleService(a.model, a.engine, a.threads, a.name, cpus=cpu_sets[0] if cpu_sets else None)
-    workers = [svc]
+    svc = NeedleService(a.model, a.engine, a.threads, a.name, cpus=cpu_sets[0] if cpu_sets else None, seqs=a.seqs)
+    engines = [svc]
     try:
         for i in range(1, a.engines):
-            workers.append(svc.spawn(cpu_sets[i] if cpu_sets else None))
+            engines.append(svc.spawn(cpu_sets[i] if cpu_sets else None))
     except Exception:
-        for w in workers:
+        for w in engines:
             w.engine.close()
         raise
-    pool = Pool(workers)
+    pool = Pool([v for e in engines for v in e.views()])
     srv = BacklogServer((a.host, a.port), make_handler(pool))
-    print(f"[needle] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(pool)} "
-          f"threads {a.threads} each tokenizer {svc.load_s:.2f} s", flush=True)
+    print(f"[needle] {svc.name} on http://{a.host}:{a.port} engine {svc.engine.info.get('engine')} engines {len(engines)} "
+          f"seqs {a.seqs} each threads {a.threads} each tokenizer {svc.load_s:.2f} s", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

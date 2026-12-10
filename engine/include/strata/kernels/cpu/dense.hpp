@@ -94,6 +94,10 @@ struct GemmOut {
 };
 void gemm_multi(ThreadPool& pool, int M, int K, const float* A, int64_t lda, const GemmOut* outs, int n_outs);
 
+// 多條序列一起解碼：A 的第 rows[0..R) 列各自當作 M = 1 的問題，outs[i].C 的同一列寫入結果。
+// 每一列的結果與 gemm_multi(pool, 1, K, A + rows[r] * lda, lda, …) 逐位元相同；2／4-bit CQ 權重的索引只解一次，給全部的列共用。
+void gemm_multi_rows1(ThreadPool& pool, int R, const int* rows, int K, const float* A, int64_t lda, const GemmOut* outs, int n_outs);
+
 // CQ 權重的子矩陣：從第 row0 列起
 WRef cq_rows(const WRef& W, int64_t row0);
 // CQ 權重第 row 列解量化成 K 個 float
@@ -120,6 +124,8 @@ void attention_bidir(ThreadPool& pool, const float* q, const float* k, const flo
 
 // RoPE（NeoX 式：前半與後半配對），x 為 [L, H*D]，第 p 列的位置是 pos0 + p
 void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0 = 0);
+// 同上，第 p 列的位置是 pos[p]（多條序列的列接在一起時用）；同一個位置的結果與 rope_neox 逐位元相同
+void rope_neox_pos(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, const int* pos);
 
 // 因果 GQA 注意力。查詢第 i 列的絕對位置是 p0 + i，只看鍵 j ∈ [max(0, p0 + i - window + 1), p0 + i]（window ≤ 0 表示不限）。
 // q：[Tq, Hq*Dqk]；k：[≥ p0+Tq, Hkv*Dqk]；v：[≥ p0+Tq, Hkv*Dv]；out：[Tq, Hq*Dv]。第 h 個查詢頭用第 h / (Hq / Hkv) 個鍵值頭。

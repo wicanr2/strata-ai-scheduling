@@ -259,10 +259,26 @@ struct Model::Site {
 };
 
 struct Model::Session {
+    std::vector<int> tokens;
     std::vector<std::vector<float>> qpre, kpre, vpre;  // 每層：投影後、卷積前，逐位置
     std::vector<std::vector<float>> kc, vc;            // 每層：注意力用的 k（卷積、norm、RoPE 後）與 v（卷積後）
     std::vector<std::vector<float>> evpre;             // 每個 Engram 站：value_proj 的輸出（卷積前）
     std::vector<float> cells;                          // 探針頭的輸入，逐位置 (L+1, d)：嵌入 ×√d、各層之後的 lane 平均
+};
+
+struct Model::Part {
+    Session* s = nullptr;
+    int seq = 0, T0 = 0, Tn = 0, r0 = 0, topk = 1;
+};
+
+struct Model::Rows {
+    std::vector<Part> parts;
+    int T = 0;               // 總列數
+    std::vector<int> part;   // 每一列所屬的段
+    std::vector<int> pos;    // 每一列在自己序列裡的位置
+    std::vector<int> tok;    // 每一列的 token
+    std::vector<int> ones;   // 長度 1 的段的列號
+    bool single() const { return parts.size() == 1; }
 };
 
 Model::Model() = default;
@@ -273,7 +289,11 @@ Model::~Model() {
 
 int Model::threads() const { return pool_ ? pool_->size() : 0; }
 
-bool Model::load(const std::string& path, int threads, std::string& err) {
+bool Model::load(const std::string& path, int threads, std::string& err, int seqs) {
+    if (seqs < 1 || seqs > 256) {
+        err = "seqs must be in 1..256";
+        return false;
+    }
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         err = "open " + path + ": " + std::strerror(errno);
@@ -594,39 +614,49 @@ bool Model::load(const std::string& path, int threads, std::string& err) {
     tok_len_ = static_cast<size_t>(recs[ti].nbytes);
 #undef NEED
 
-    s_ = std::make_unique<Session>();
-    s_->qpre.resize(static_cast<size_t>(L));
-    s_->kpre.resize(static_cast<size_t>(L));
-    s_->vpre.resize(static_cast<size_t>(L));
-    s_->kc.resize(static_cast<size_t>(L));
-    s_->vc.resize(static_cast<size_t>(L));
-    s_->evpre.resize(sites_.size());
+    s_.clear();
+    for (int i = 0; i < seqs; ++i) {
+        auto s = std::make_unique<Session>();
+        s->qpre.resize(static_cast<size_t>(L));
+        s->kpre.resize(static_cast<size_t>(L));
+        s->vpre.resize(static_cast<size_t>(L));
+        s->kc.resize(static_cast<size_t>(L));
+        s->vc.resize(static_cast<size_t>(L));
+        s->evpre.resize(sites_.size());
+        s_.push_back(std::move(s));
+    }
     pool_ = std::make_unique<cpu::ThreadPool>(threads);
     return true;
 }
 
-void Model::reset() {
-    std::string err;
-    truncate(0, err);
+int Model::length(int seq) const {
+    return seq >= 0 && seq < seqs() ? static_cast<int>(s_[static_cast<size_t>(seq)]->tokens.size()) : 0;
 }
 
-bool Model::truncate(int n, std::string& err) {
-    if (n < 0 || n > length()) {
+bool Model::reset(int seq, std::string& err) { return truncate(seq, 0, err); }
+
+bool Model::truncate(int seq, int n, std::string& err) {
+    if (seq < 0 || seq >= seqs()) {
+        err = "seq out of range";
+        return false;
+    }
+    if (n < 0 || n > length(seq)) {
         err = "truncate length out of range";
         return false;
     }
     const Config& c = cfg_;
+    Session& S = *s_[static_cast<size_t>(seq)];
     const size_t N = static_cast<size_t>(n);
-    tokens_.resize(N);
+    S.tokens.resize(N);
     for (int l = 0; l < c.layers; ++l) {
-        s_->qpre[l].resize(N * c.heads * c.qk);
-        s_->kpre[l].resize(N * c.kv_heads * c.qk);
-        s_->vpre[l].resize(N * c.kv_heads * c.vd);
-        s_->kc[l].resize(N * c.kv_heads * c.qk);
-        s_->vc[l].resize(N * c.kv_heads * c.vd);
+        S.qpre[l].resize(N * c.heads * c.qk);
+        S.kpre[l].resize(N * c.kv_heads * c.qk);
+        S.vpre[l].resize(N * c.kv_heads * c.vd);
+        S.kc[l].resize(N * c.kv_heads * c.qk);
+        S.vc[l].resize(N * c.kv_heads * c.vd);
     }
-    for (auto& e : s_->evpre) e.resize(N * c.d);
-    s_->cells.resize(N * static_cast<size_t>(c.layers + 1) * c.d);
+    for (auto& e : S.evpre) e.resize(N * c.d);
+    S.cells.resize(N * static_cast<size_t>(c.layers + 1) * c.d);
     return true;
 }
 
@@ -683,41 +713,80 @@ void Model::hada_mlp(int l, const float* h, float* out) const {
     for (int k = 0; k < d; ++k) out[k] = y.d4[k] * t[k];
 }
 
-void Model::attention(int l, int T0, int Tn, const std::vector<float>& h, std::vector<float>& out) {
+void Model::mm(const Rows& R, int K, const float* A, int64_t lda, const cpu::GemmOut* outs, int n_outs) {
+    cpu::ThreadPool& pool = *pool_;
+    auto call = [&](int M, const float* a, const cpu::GemmOut* o) {
+        if (n_outs == 1)
+            cpu::gemm(pool, M, o[0].N, K, a, lda, o[0].W, o[0].bias, o[0].C, o[0].ldc, false);
+        else
+            cpu::gemm_multi(pool, M, K, a, lda, o, n_outs);
+    };
+    if (R.single()) {
+        call(R.T, A, outs);
+        return;
+    }
+    std::vector<cpu::GemmOut> shifted(static_cast<size_t>(n_outs));
+    for (const Part& p : R.parts) {
+        if (p.Tn == 1) continue;
+        for (int i = 0; i < n_outs; ++i) {
+            shifted[static_cast<size_t>(i)] = outs[i];
+            shifted[static_cast<size_t>(i)].C = outs[i].C + static_cast<size_t>(p.r0) * outs[i].ldc;
+        }
+        call(p.Tn, A + static_cast<size_t>(p.r0) * lda, shifted.data());
+    }
+    if (!R.ones.empty()) cpu::gemm_multi_rows1(pool, static_cast<int>(R.ones.size()), R.ones.data(), K, A, lda, outs, n_outs);
+}
+
+void Model::mm_last(int nparts, int K, const float* A, int64_t lda, const cpu::GemmOut& out) {
+    if (nparts == 1) {
+        cpu::gemm(*pool_, 1, out.N, K, A, lda, out.W, out.bias, out.C, out.ldc, false);
+        return;
+    }
+    std::vector<int> rows(static_cast<size_t>(nparts));
+    std::iota(rows.begin(), rows.end(), 0);
+    cpu::gemm_multi_rows1(*pool_, nparts, rows.data(), K, A, lda, &out, 1);
+}
+
+void Model::attention(int l, const Rows& R, const std::vector<float>& h, std::vector<float>& out) {
     const Config& c = cfg_;
     const Layer& y = layers_[static_cast<size_t>(l)];
     cpu::ThreadPool& pool = *pool_;
-    Session& S = *s_;
     const int d = c.d, Cq = c.heads * c.qk, Ck = c.kv_heads * c.qk, Cv = c.kv_heads * c.vd, Co = c.heads * c.vd;
+    const int Tn = R.T;
     const size_t T = static_cast<size_t>(Tn);
     std::vector<float> qp(T * Cq), kp(T * Ck), vp(T * Cv), g(T * Co);
     const cpu::GemmOut qkvg[4] = {{y.q, Cq, nullptr, qp.data(), Cq}, {y.k, Ck, nullptr, kp.data(), Ck}, {y.v, Cv, nullptr, vp.data(), Cv}, {y.g, Co, nullptr, g.data(), Co}};
-    cpu::gemm_multi(pool, Tn, d, h.data(), d, qkvg, 4);
-    S.qpre[l].insert(S.qpre[l].end(), qp.begin(), qp.end());
-    S.kpre[l].insert(S.kpre[l].end(), kp.begin(), kp.end());
-    S.vpre[l].insert(S.vpre[l].end(), vp.begin(), vp.end());
-    // 3 抽頭因果卷積：z[t] = Σ_j taps[j] · pre[t - j]（t - j < 0 的項為 0）
-    auto conv = [&](const std::vector<float>& hist, const std::vector<float>& taps, int C, std::vector<float>& dst) {
+    mm(R, d, h.data(), d, qkvg, 4);
+    for (const Part& p : R.parts) {
+        Session& S = *p.s;
+        const size_t a = static_cast<size_t>(p.r0), b = a + static_cast<size_t>(p.Tn);
+        S.qpre[l].insert(S.qpre[l].end(), qp.begin() + a * Cq, qp.begin() + b * Cq);
+        S.kpre[l].insert(S.kpre[l].end(), kp.begin() + a * Ck, kp.begin() + b * Ck);
+        S.vpre[l].insert(S.vpre[l].end(), vp.begin() + a * Cv, vp.begin() + b * Cv);
+    }
+    // 3 抽頭因果卷積：z[t] = Σ_j taps[j] · pre[t - j]（t - j < 0 的項為 0），pre 是該列自己序列第 l 層的歷史
+    auto conv_l = [&](std::vector<std::vector<float>> Session::*field, const std::vector<float>& taps, int C, std::vector<float>& dst) {
         dst.assign(T * C, 0.0f);
         pool.parallel_for(Tn, [&](int t, int) {
-            const int pos = T0 + t;
+            const int pos = R.pos[static_cast<size_t>(t)];
+            const std::vector<float>& H = ((*R.parts[static_cast<size_t>(R.part[static_cast<size_t>(t)])].s).*field)[static_cast<size_t>(l)];
             float* o = dst.data() + static_cast<size_t>(t) * C;
             if (!c.taps) {
-                std::memcpy(o, hist.data() + static_cast<size_t>(pos) * C, sizeof(float) * C);
+                std::memcpy(o, H.data() + static_cast<size_t>(pos) * C, sizeof(float) * C);
                 return;
             }
             for (int j = 0; j < c.taps; ++j) {
                 if (pos - j < 0) continue;
-                const float* src = hist.data() + static_cast<size_t>(pos - j) * C;
+                const float* src = H.data() + static_cast<size_t>(pos - j) * C;
                 const float* tp = taps.data() + static_cast<size_t>(j) * C;
                 for (int i = 0; i < C; ++i) o[i] += tp[i] * src[i];
             }
         });
     };
     std::vector<float> q, k, v;
-    conv(S.qpre[l], y.q_taps, Cq, q);
-    conv(S.kpre[l], y.k_taps, Ck, k);
-    conv(S.vpre[l], y.v_taps, Cv, v);
+    conv_l(&Session::qpre, y.q_taps, Cq, q);
+    conv_l(&Session::kpre, y.k_taps, Ck, k);
+    conv_l(&Session::vpre, y.v_taps, Cv, v);
     pool.parallel_for(Tn, [&](int t, int) {
         for (int hh = 0; hh < c.heads; ++hh) {
             float* p = q.data() + static_cast<size_t>(t) * Cq + static_cast<size_t>(hh) * c.qk;
@@ -728,24 +797,34 @@ void Model::attention(int l, int T0, int Tn, const std::vector<float>& h, std::v
             zc_rms(p, y.k_norm.data(), p, c.qk);
         }
     });
-    cpu::rope_neox(pool, q.data(), Tn, c.heads, c.qk, Cq, c.rope_theta, T0);
-    cpu::rope_neox(pool, k.data(), Tn, c.kv_heads, c.qk, Ck, c.rope_theta, T0);
-    S.kc[l].insert(S.kc[l].end(), k.begin(), k.end());
-    S.vc[l].insert(S.vc[l].end(), v.begin(), v.end());
+    if (R.single()) {
+        cpu::rope_neox(pool, q.data(), Tn, c.heads, c.qk, Cq, c.rope_theta, R.parts[0].T0);
+        cpu::rope_neox(pool, k.data(), Tn, c.kv_heads, c.qk, Ck, c.rope_theta, R.parts[0].T0);
+    } else {
+        cpu::rope_neox_pos(pool, q.data(), Tn, c.heads, c.qk, Cq, c.rope_theta, R.pos.data());
+        cpu::rope_neox_pos(pool, k.data(), Tn, c.kv_heads, c.qk, Ck, c.rope_theta, R.pos.data());
+    }
     std::vector<float> att(T * Co);
     const bool global = (c.global_mask >> l) & 1;
-    cpu::attention_causal(pool, q.data(), Cq, S.kc[l].data(), Ck, S.vc[l].data(), Cv, att.data(), Co, Tn, T0, c.heads, c.kv_heads, c.qk, c.vd,
-                          global ? 0 : c.window, 1.0f / std::sqrt(static_cast<float>(c.qk)));
+    for (const Part& p : R.parts) {
+        Session& S = *p.s;
+        const size_t a = static_cast<size_t>(p.r0), b = a + static_cast<size_t>(p.Tn);
+        S.kc[l].insert(S.kc[l].end(), k.begin() + a * Ck, k.begin() + b * Ck);
+        S.vc[l].insert(S.vc[l].end(), v.begin() + a * Cv, v.begin() + b * Cv);
+        cpu::attention_causal(pool, q.data() + a * Cq, Cq, S.kc[l].data(), Ck, S.vc[l].data(), Cv, att.data() + a * Co, Co, p.Tn, p.T0, c.heads,
+                              c.kv_heads, c.qk, c.vd, global ? 0 : c.window, 1.0f / std::sqrt(static_cast<float>(c.qk)));
+    }
     cpu::sigmoid_mul(g.data(), att.data(), static_cast<int>(att.size()));
     out.resize(T * d);
-    cpu::gemm(pool, Tn, d, Co, att.data(), Co, y.o, nullptr, out.data(), d, false);
+    const cpu::GemmOut o{y.o, d, nullptr, out.data(), d};
+    mm(R, Co, att.data(), Co, &o, 1);
 }
 
-void Model::block(int l, int T0, int Tn, std::vector<float>& x, const std::vector<std::vector<float>>& ek, const std::vector<std::vector<float>>& ev) {
+void Model::block(int l, const Rows& R, std::vector<float>& x, const std::vector<std::vector<float>>& ek, const std::vector<std::vector<float>>& ev) {
     const Config& c = cfg_;
     const Layer& y = layers_[static_cast<size_t>(l)];
     cpu::ThreadPool& pool = *pool_;
-    const int d = c.d;
+    const int d = c.d, Tn = R.T;
     const int s = site_of_layer_[static_cast<size_t>(l)];
     if (s >= 0) {
         // Engram：alpha = sigmoid(rms_unit(x) · rms_unit(k) / sqrt(d))，x += alpha · v
@@ -767,7 +846,7 @@ void Model::block(int l, int T0, int Tn, std::vector<float>& x, const std::vecto
     const size_t T = static_cast<size_t>(Tn);
     std::vector<float> hbuf(T * d), a;
     pool.parallel_for(Tn, [&](int t, int) { zc_rms(x.data() + static_cast<size_t>(t) * d, y.norm_in.data(), hbuf.data() + static_cast<size_t>(t) * d, d); });
-    attention(l, T0, Tn, hbuf, a);
+    attention(l, R, hbuf, a);
     stage_mark(5);
     pool.parallel_for(Tn, [&](int t, int) {
         float* at = a.data() + static_cast<size_t>(t) * d;
@@ -784,29 +863,116 @@ void Model::block(int l, int T0, int Tn, std::vector<float>& x, const std::vecto
     stage_mark(6);
 }
 
-bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
+namespace {
+// segs 合法才填 R：序列在範圍內且不重複、ids 非空且在詞表內、不超過 max_seq
+bool plan_rows(const std::vector<Seg>& segs, int nseq, const Config& c, std::vector<int> lengths, std::string& err) {
+    std::vector<char> used(static_cast<size_t>(nseq), 0);
+    for (const Seg& g : segs) {
+        if (g.seq < 0 || g.seq >= nseq) {
+            err = "seq out of range: " + std::to_string(g.seq);
+            return false;
+        }
+        if (used[static_cast<size_t>(g.seq)]) {
+            err = "seq " + std::to_string(g.seq) + " appears twice";
+            return false;
+        }
+        used[static_cast<size_t>(g.seq)] = 1;
+        if (g.ids.empty()) {
+            err = "no token ids";
+            return false;
+        }
+        for (int id : g.ids)
+            if (id < 0 || id >= c.vocab) {
+                err = "token id out of range: " + std::to_string(id);
+                return false;
+            }
+        if (lengths[static_cast<size_t>(g.seq)] + static_cast<int>(g.ids.size()) > c.max_seq) {
+            err = "sequence would exceed max_seq " + std::to_string(c.max_seq);
+            return false;
+        }
+        if (g.topk < 1) {
+            err = "top must be >= 1";
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool Model::feed(int seq, const std::vector<int>& ids, int topk, const std::string& dump, Step& out, std::string& err) {
+    std::vector<Seg> segs(1);
+    segs[0].seq = seq;
+    segs[0].ids = ids;
+    segs[0].topk = topk;
+    std::vector<int> lengths(static_cast<size_t>(seqs()));
+    for (int i = 0; i < seqs(); ++i) lengths[static_cast<size_t>(i)] = length(i);
+    if (!plan_rows(segs, seqs(), cfg_, lengths, err)) return false;
+    Rows R;
+    Part p;
+    p.s = s_[static_cast<size_t>(seq)].get();
+    p.seq = seq;
+    p.T0 = length(seq);
+    p.Tn = static_cast<int>(ids.size());
+    p.topk = topk;
+    R.parts.push_back(p);
+    R.T = p.Tn;
+    for (int t = 0; t < p.Tn; ++t) {
+        R.part.push_back(0);
+        R.pos.push_back(p.T0 + t);
+        R.tok.push_back(ids[static_cast<size_t>(t)]);
+    }
+    if (p.Tn == 1) R.ones.push_back(0);
+    std::vector<Step> st;
+    if (!forward(R, dump, st, err)) return false;
+    out = st[0];
+    return true;
+}
+
+bool Model::batch(const std::vector<Seg>& segs, std::vector<Step>& out, std::string& err) {
+    if (segs.empty()) {
+        err = "empty batch";
+        return false;
+    }
+    std::vector<int> lengths(static_cast<size_t>(seqs()));
+    for (int i = 0; i < seqs(); ++i) lengths[static_cast<size_t>(i)] = length(i);
+    if (!plan_rows(segs, seqs(), cfg_, lengths, err)) return false;
+    Rows R;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const Seg& g = segs[i];
+        Part p;
+        p.s = s_[static_cast<size_t>(g.seq)].get();
+        p.seq = g.seq;
+        p.T0 = length(g.seq);
+        p.Tn = static_cast<int>(g.ids.size());
+        p.r0 = R.T;
+        p.topk = g.topk;
+        for (int t = 0; t < p.Tn; ++t) {
+            R.part.push_back(static_cast<int>(i));
+            R.pos.push_back(p.T0 + t);
+            R.tok.push_back(g.ids[static_cast<size_t>(t)]);
+        }
+        if (p.Tn == 1) R.ones.push_back(p.r0);
+        R.T += p.Tn;
+        R.parts.push_back(p);
+    }
+    return forward(R, "", out, err);
+}
+
+bool Model::forward(const Rows& R, const std::string& dump, std::vector<Step>& out, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
     g_tick = t_start;
     const Config& c = cfg_;
-    if (ids.empty()) {
-        err = "no token ids";
+    const bool want_dump = !dump.empty();
+    if (want_dump && !R.single()) {
+        err = "dump needs a single sequence";
         return false;
     }
-    for (int id : ids)
-        if (id < 0 || id >= c.vocab) {
-            err = "token id out of range: " + std::to_string(id);
-            return false;
-        }
-    const int T0 = length(), Tn = static_cast<int>(ids.size());
-    if (T0 + Tn > c.max_seq) {
-        err = "sequence would exceed max_seq " + std::to_string(c.max_seq);
-        return false;
-    }
-    tokens_.insert(tokens_.end(), ids.begin(), ids.end());
+    for (const Part& p : R.parts)
+        p.s->tokens.insert(p.s->tokens.end(), R.tok.begin() + p.r0, R.tok.begin() + p.r0 + p.Tn);
     cpu::ThreadPool& pool = *pool_;
     const int d = c.d, nl = c.lanes, nC = nl * d, L = c.layers;
+    const int Tn = R.T;
     const size_t T = static_cast<size_t>(Tn);
-    const bool want_dump = !dump.empty();
 
     // 1. Engram（architecture.py engram_indices、Engram、_engram_kv）：每站的 k 與卷積後的 v，只依 token
     const int ns = static_cast<int>(sites_.size());
@@ -816,14 +982,15 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         const int stride = c.seed_heads ? c.seed_heads : eheads;
         std::vector<int64_t> row(T * c.tables);
         for (int t = 0; t < Tn; ++t) {
-            const int pos = T0 + t;
+            const int pos = R.pos[static_cast<size_t>(t)];
+            const std::vector<int>& toks = R.parts[static_cast<size_t>(R.part[static_cast<size_t>(t)])].s->tokens;
             int col = 0;
             for (size_t oi = 0; oi < c.orders.size(); ++oi) {
                 const int order = c.orders[oi];
                 for (int hh = 0; hh < eheads; ++hh, ++col) {
                     uint32_t acc = 0x9E3779B9u * static_cast<uint32_t>(static_cast<int>(oi) * stride + hh + 1);
                     for (int j = 0; j < order; ++j) {
-                        const uint32_t u = pos - j >= 0 ? static_cast<uint32_t>(tokens_[static_cast<size_t>(pos - j)]) : 0u;
+                        const uint32_t u = pos - j >= 0 ? static_cast<uint32_t>(toks[static_cast<size_t>(pos - j)]) : 0u;
                         acc = (acc ^ u) * 0x01000193u;
                     }
                     acc ^= acc >> 15;
@@ -847,12 +1014,15 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
             });
             ek[s].resize(T * d);
             const cpu::GemmOut kv[2] = {{site.key, d, nullptr, ek[s].data(), d}, {site.value, d, nullptr, vp.data(), d}};
-            cpu::gemm_multi(pool, Tn, Ke, e.data(), Ke, kv, 2);
-            std::vector<float>& hist = s_->evpre[static_cast<size_t>(s)];
-            hist.insert(hist.end(), vp.begin(), vp.end());
+            mm(R, Ke, e.data(), Ke, kv, 2);
+            for (const Part& p : R.parts) {
+                std::vector<float>& hist = p.s->evpre[static_cast<size_t>(s)];
+                hist.insert(hist.end(), vp.begin() + static_cast<size_t>(p.r0) * d, vp.begin() + static_cast<size_t>(p.r0 + p.Tn) * d);
+            }
             ev[s].assign(T * d, 0.0f);
             pool.parallel_for(Tn, [&](int t, int) {
-                const int pos = T0 + t;
+                const int pos = R.pos[static_cast<size_t>(t)];
+                const std::vector<float>& hist = R.parts[static_cast<size_t>(R.part[static_cast<size_t>(t)])].s->evpre[static_cast<size_t>(s)];
                 float* o = ev[s].data() + static_cast<size_t>(t) * d;
                 for (int j = 0; j < c.eg_taps; ++j) {
                     const int p = pos - j * c.eg_dilation;
@@ -866,18 +1036,21 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     }
 
     stage_mark(0);
-    // 2. 嵌入 ×√d，複製到每條 lane
+    // 2. 嵌入 ×√d，複製到每條 lane；cells 逐列指向自己序列的位置
     std::vector<float> S(T * nC);
     const size_t cstride = static_cast<size_t>(L + 1) * d;  // 每個位置的 cells
-    s_->cells.resize(static_cast<size_t>(T0 + Tn) * cstride);
-    float* cells = s_->cells.data() + static_cast<size_t>(T0) * cstride;
+    for (const Part& p : R.parts) p.s->cells.resize(static_cast<size_t>(p.T0 + p.Tn) * cstride);
+    std::vector<float*> cellp(T);
+    for (int t = 0; t < Tn; ++t)
+        cellp[static_cast<size_t>(t)] = R.parts[static_cast<size_t>(R.part[static_cast<size_t>(t)])].s->cells.data() +
+                                        static_cast<size_t>(R.pos[static_cast<size_t>(t)]) * cstride;
     const float escale = static_cast<float>(std::sqrt(static_cast<double>(d)));
     pool.parallel_for(Tn, [&](int t, int) {
         float* s0 = S.data() + static_cast<size_t>(t) * nC;
-        cpu::cq_dequant_row(embed_, ids[static_cast<size_t>(t)], d, s0);
+        cpu::cq_dequant_row(embed_, R.tok[static_cast<size_t>(t)], d, s0);
         for (int i = 0; i < d; ++i) s0[i] *= escale;
         for (int k = 1; k < nl; ++k) std::memcpy(s0 + static_cast<size_t>(k) * d, s0, sizeof(float) * d);
-        std::memcpy(cells + static_cast<size_t>(t) * cstride, s0, sizeof(float) * d);
+        std::memcpy(cellp[static_cast<size_t>(t)], s0, sizeof(float) * d);
     });
 
     stage_mark(1);
@@ -889,7 +1062,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         const cpu::GemmOut phi[3] = {{cpu::cq_rows(phi_pre_, static_cast<int64_t>(l) * nl), nl, nullptr, hp.data(), nl},
                                      {cpu::cq_rows(phi_post_, static_cast<int64_t>(l) * nl), nl, nullptr, hq.data(), nl},
                                      {cpu::cq_rows(phi_res_, static_cast<int64_t>(l) * nl * nl), nl * nl, nullptr, hr.data(), nl * nl}};
-        cpu::gemm_multi(pool, Tn, nC, nx.data(), nC, phi, 3);
+        mm(R, nC, nx.data(), nC, phi, 3);
         stage_mark(3);
         const int lane = l % nl;
         pool.parallel_for(Tn, [&](int t, int) {
@@ -912,7 +1085,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         });
         x = u;
         stage_mark(4);
-        block(l, T0, Tn, x, ek, ev);
+        block(l, R, x, ek, ev);
         pool.parallel_for(Tn, [&](int t, int) {
             float* st = S.data() + static_cast<size_t>(t) * nC;
             thread_local std::vector<float> old;
@@ -920,7 +1093,7 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
             const float* M = hres.data() + static_cast<size_t>(t) * nl * nl;
             const float* xt = x.data() + static_cast<size_t>(t) * d;
             const float* ut = u.data() + static_cast<size_t>(t) * d;
-            float* hd = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l + 1) * d;
+            float* hd = cellp[static_cast<size_t>(t)] + static_cast<size_t>(l + 1) * d;
 #ifdef NEEDLE_X86
             if (use_avx2() && d % 8 == 0) {
                 lane_mix_avx2(M, old.data(), hpost.data() + static_cast<size_t>(t) * nl, xt, ut, st, hd, nl, d);
@@ -945,11 +1118,13 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         stage_mark(7);
     }
 
-    // 4. lane 平均、final norm、綁定詞嵌入的輸出頭
-    const int nrows = want_dump ? Tn : 1, first = want_dump ? 0 : Tn - 1, V = c.out_vocab;
+    // 4. lane 平均、final norm、綁定詞嵌入的輸出頭。dump 時算這一段的每一列，否則每段只算最後一列
+    const int np = static_cast<int>(R.parts.size()), V = c.out_vocab;
+    const int nrows = want_dump ? Tn : np;
     std::vector<float> xf(static_cast<size_t>(nrows) * d), logits(static_cast<size_t>(nrows) * V);
     for (int r = 0; r < nrows; ++r) {
-        const float* st = S.data() + static_cast<size_t>(first + r) * nC;
+        const int src = want_dump ? r : R.parts[static_cast<size_t>(r)].r0 + R.parts[static_cast<size_t>(r)].Tn - 1;
+        const float* st = S.data() + static_cast<size_t>(src) * nC;
         float* o = xf.data() + static_cast<size_t>(r) * d;
         for (int k = 0; k < d; ++k) {
             float sum = 0.0f;
@@ -958,26 +1133,37 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
         }
         zc_rms(o, final_norm_.data(), o, d);
     }
-    cpu::gemm(pool, nrows, V, d, xf.data(), d, embed_, nullptr, logits.data(), V, false);
+    if (want_dump)
+        cpu::gemm(pool, nrows, V, d, xf.data(), d, embed_, nullptr, logits.data(), V, false);
+    else
+        mm_last(np, d, xf.data(), d, cpu::GemmOut{embed_, V, nullptr, logits.data(), V});
     stage_mark(8);
-    const float* last = logits.data() + static_cast<size_t>(nrows - 1) * V;
+    out.assign(static_cast<size_t>(np), Step{});
     std::vector<int> idx(static_cast<size_t>(V));
-    std::iota(idx.begin(), idx.end(), 0);
-    const int K = std::max(1, std::min(topk, V));
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return last[a] > last[b] || (last[a] == last[b] && a < b); });
-    {
-        float mx = last[0];
-        for (int i = 1; i < V; ++i) mx = std::max(mx, last[i]);
-        double s = 0;
-        for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(last[i] - mx));
-        out.lse = mx + static_cast<float>(std::log(s));
+    for (int pi = 0; pi < np; ++pi) {
+        const Part& p = R.parts[static_cast<size_t>(pi)];
+        const float* last = logits.data() + static_cast<size_t>(want_dump ? nrows - 1 : pi) * V;
+        std::iota(idx.begin(), idx.end(), 0);
+        const int K = std::max(1, std::min(p.topk, V));
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return last[a] > last[b] || (last[a] == last[b] && a < b); });
+        Step& o = out[static_cast<size_t>(pi)];
+        {
+            float mx = last[0];
+            for (int i = 1; i < V; ++i) mx = std::max(mx, last[i]);
+            double s = 0;
+            for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(last[i] - mx));
+            o.lse = mx + static_cast<float>(std::log(s));
+        }
+        o.seq = p.seq;
+        for (int i = 0; i < K; ++i) o.top.emplace_back(idx[static_cast<size_t>(i)], last[idx[static_cast<size_t>(i)]]);
+        o.length = static_cast<int>(p.s->tokens.size());
     }
-    out.top.clear();
-    for (int i = 0; i < K; ++i) out.top.emplace_back(idx[static_cast<size_t>(i)], last[idx[static_cast<size_t>(i)]]);
-    out.length = length();
     stage_mark(9);
-    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    for (Step& o : out) o.ms = ms;
     if (want_dump) {
+        const Part& p = R.parts[0];
+        const float* cells = p.s->cells.data() + static_cast<size_t>(p.T0) * cstride;
         if (!write_f32(dump + ".logits.f32", logits.data(), logits.size(), err)) return false;
         std::vector<float> hid(static_cast<size_t>(L + 1) * T * d);  // (L+1, Tn, d)
         for (int l = 0; l <= L; ++l)
@@ -994,14 +1180,20 @@ bool Model::feed(const std::vector<int>& ids, int topk, const std::string& dump,
     return true;
 }
 
-bool Model::confidence(float& logit, double& ms, std::string& err) {
+bool Model::confidence(int seq, float& logit, double& ms, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
     const Config& c = cfg_;
     if (!c.has_confidence) {
         err = "this .cact has no confidence head";
         return false;
     }
-    const int T = length();
+    if (seq < 0 || seq >= seqs()) {
+        err = "seq out of range";
+        return false;
+    }
+    const Session& S = *s_[static_cast<size_t>(seq)];
+    const std::vector<int>& tokens = S.tokens;
+    const int T = length(seq);
     if (T == 0) {
         err = "empty sequence";
         return false;
@@ -1009,10 +1201,10 @@ bool Model::confidence(float& logit, double& ms, std::string& err) {
     const Probe& h = conf_;
     const int d = c.d, L1 = c.layers + 1, M = L1 * h.k;
     const size_t cstride = static_cast<size_t>(L1) * d;
-    const float* cells = s_->cells.data();
+    const float* cells = S.cells.data();
     const double isd = 1.0 / std::sqrt(static_cast<double>(d));
     const int pad = tok_len_ >= 8 ? static_cast<int>(rd<uint32_t>(tok_ + 4)) : 0;  // probe_pool 的 keep：PAD 位置不參與
-    if (std::all_of(tokens_.begin(), tokens_.end(), [&](int id) { return id == pad; })) {
+    if (std::all_of(tokens.begin(), tokens.end(), [&](int id) { return id == pad; })) {
         err = "sequence has only padding";
         return false;
     }
@@ -1026,7 +1218,7 @@ bool Model::confidence(float& logit, double& ms, std::string& err) {
             const float* x = cells + static_cast<size_t>(t) * cstride + static_cast<size_t>(l) * d;
             double s = 0;
             for (int i = 0; i < d; ++i) s += static_cast<double>(x[i]) * pr[i];
-            sc[static_cast<size_t>(t)] = tokens_[static_cast<size_t>(t)] == pad ? -INFINITY : static_cast<float>(s * isd);
+            sc[static_cast<size_t>(t)] = tokens[static_cast<size_t>(t)] == pad ? -INFINITY : static_cast<float>(s * isd);
         }
         softmax_inplace(sc.data(), T);
         std::vector<double> acc(static_cast<size_t>(d), 0.0);

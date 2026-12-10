@@ -483,6 +483,64 @@ SD_AVX2 void cq_dot4(const WRef& W, int64_t n0, int nr, int Kp, const float* a, 
     for (int r = 0; r < nr; ++r) out[r] = o[r];
 }
 
+// 多條序列一起解碼（gemm_multi_rows1）：MB 列 activation 各自當作 M = 1 的問題，對權重第 n 列各算一個輸出。
+// 每一列 m 的運算與 cq_dot4 完全相同：組範數先乘進碼本、單一累加器沿 k 由小到大 FMA、最後 hsum8，所以結果逐位元相同；
+// 不同的是權重的索引只解一次，給 MB 列共用。a[m] 是第 m 列旋轉後的 activation（長 Kp），out[m] 是第 m 列的輸出。
+template <int BITS, int MB>
+SD_AVX2 void cq_dot_rows(const WRef& W, int64_t n, int Kp, const float* const* a, float* out) {
+    const int G = W.group, ng = Kp / G;
+    const uint8_t* row = static_cast<const uint8_t*>(W.p) + n * W.ld;
+    const uint16_t* nrm = W.norms + n * ng;
+    alignas(32) float cb[16] = {};
+    for (int i = 0; i < (1 << BITS); ++i) cb[i] = W.codebook[i];
+    const __m256 cb0 = _mm256_load_ps(cb), cb1 = _mm256_load_ps(cb + 8);
+    const __m256i mask = _mm256_set1_epi32((1 << BITS) - 1);
+    __m256 acc[MB];
+    for (int m = 0; m < MB; ++m) acc[m] = _mm256_setzero_ps();
+    if (BITS == 2) {
+        const __m256i sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14), sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
+        for (int g = 0; g < ng; ++g) {
+            const __m256 c = _mm256_mul_ps(cb0, _mm256_set1_ps(f16_to_f32(nrm[g])));
+            for (int k = g * G; k < (g + 1) * G; k += 16) {
+                const __m256i b = bcast32(row + k / 4);
+                const __m256 w0 = _mm256_permutevar8x32_ps(c, _mm256_and_si256(_mm256_srlv_epi32(b, sh0), mask));
+                const __m256 w1 = _mm256_permutevar8x32_ps(c, _mm256_and_si256(_mm256_srlv_epi32(b, sh1), mask));
+                for (int m = 0; m < MB; ++m) {
+                    acc[m] = _mm256_fmadd_ps(_mm256_loadu_ps(a[m] + k), w0, acc[m]);
+                    acc[m] = _mm256_fmadd_ps(_mm256_loadu_ps(a[m] + k + 8), w1, acc[m]);
+                }
+            }
+        }
+    } else {
+        const __m256i sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+        for (int g = 0; g < ng; ++g) {
+            const __m256 s = _mm256_set1_ps(f16_to_f32(nrm[g]));
+            const __m256 c0 = _mm256_mul_ps(cb0, s), c1 = _mm256_mul_ps(cb1, s);
+            for (int k = g * G; k < (g + 1) * G; k += 8) {
+                const __m256i idx = _mm256_and_si256(_mm256_srlv_epi32(bcast32(row + k / 2), sh), mask);
+                const __m256 w = _mm256_blendv_ps(_mm256_permutevar8x32_ps(c0, idx), _mm256_permutevar8x32_ps(c1, idx),
+                                                  _mm256_castsi256_ps(_mm256_slli_epi32(idx, 28)));
+                for (int m = 0; m < MB; ++m) acc[m] = _mm256_fmadd_ps(_mm256_loadu_ps(a[m] + k), w, acc[m]);
+            }
+        }
+    }
+    for (int m = 0; m < MB; ++m) out[m] = hsum8(acc[m]);
+}
+
+template <int BITS>
+void cq_dot_rows_n(const WRef& W, int64_t n, int Kp, const float* const* a, int mb, float* out) {
+    switch (mb) {
+        case 1: cq_dot_rows<BITS, 1>(W, n, Kp, a, out); break;
+        case 2: cq_dot_rows<BITS, 2>(W, n, Kp, a, out); break;
+        case 3: cq_dot_rows<BITS, 3>(W, n, Kp, a, out); break;
+        case 4: cq_dot_rows<BITS, 4>(W, n, Kp, a, out); break;
+        case 5: cq_dot_rows<BITS, 5>(W, n, Kp, a, out); break;
+        case 6: cq_dot_rows<BITS, 6>(W, n, Kp, a, out); break;
+        case 7: cq_dot_rows<BITS, 7>(W, n, Kp, a, out); break;
+        default: cq_dot_rows<BITS, 8>(W, n, Kp, a, out); break;
+    }
+}
+
 }  // namespace
 #endif
 
@@ -786,6 +844,67 @@ void gemm_multi(ThreadPool& pool, int M, int K, const float* A, int64_t lda, con
     std::vector<float> rot(static_cast<size_t>(M) * Kp);
     cq_rotate(pool, M, K, Kp, G, A, lda, rot.data());
     cq_gemv_multi(pool, M, Kp, rot.data(), outs, n_outs);
+}
+
+void gemm_multi_rows1(ThreadPool& pool, int R, const int* rows, int K, const float* A, int64_t lda, const GemmOut* outs, int n_outs) {
+    if (R <= 0 || n_outs <= 0) return;
+    const Timed timed(&Profile::gemm);
+    if (Timed::depth == 1 && profile().on) ++profile().gemm_calls;
+    // 不能走 CQ GEMV 的權重：逐列照 M = 1 呼叫 gemm（gemm_multi 在 M = 1 時對這種權重也是逐個呼叫 gemm）
+    std::vector<int> fast;
+    for (int i = 0; i < n_outs; ++i) {
+        if (cq_gemv_ok(outs[i].W, 1)) {
+            fast.push_back(i);
+            continue;
+        }
+        const GemmOut& o = outs[i];
+        for (int r = 0; r < R; ++r)
+            gemm(pool, 1, o.N, K, A + static_cast<size_t>(rows[r]) * lda, lda, o.W, o.bias, o.C + static_cast<size_t>(rows[r]) * o.ldc, o.ldc, false);
+    }
+#ifdef SD_X86
+    // 依 group 分組（旋轉依 group 而定）；同一組的輸入只旋轉一次，所有輸出列切成一組工作、一次分派
+    while (!fast.empty()) {
+        const int G = outs[fast[0]].W.group, Kp = (K + G - 1) / G * G;
+        std::vector<int> grp, rest;
+        for (int i : fast) (outs[i].W.group == G ? grp : rest).push_back(i);
+        fast.swap(rest);
+        std::vector<float> rot(static_cast<size_t>(R) * Kp);
+        pool.parallel_for((R + 7) / 8, [&](int blk, int) {  // 與 cq_rotate 對單列做的事相同
+            for (int r = blk * 8; r < std::min(R, blk * 8 + 8); ++r) {
+                float* d = rot.data() + static_cast<size_t>(r) * Kp;
+                std::memcpy(d, A + static_cast<size_t>(rows[r]) * lda, sizeof(float) * static_cast<size_t>(K));
+                std::fill(d + K, d + Kp, 0.0f);
+                hadamard_groups(d, Kp, G);
+            }
+        });
+        int total = 0;
+        for (int i : grp) total += outs[i].N;
+        // 每個工作的權重列數：讓每條執行緒約有 4 個工作，上限 64（同 cq_gemv_multi）
+        const int want = std::max(1, pool.size() * 4);
+        const int per = std::min(64, std::max(4, ((total + want - 1) / want + 3) / 4 * 4));
+        struct Task {
+            int out, n0, nr;
+        };
+        std::vector<Task> tasks;
+        for (int i : grp)
+            for (int n0 = 0; n0 < outs[i].N; n0 += per) tasks.push_back({i, n0, std::min(per, outs[i].N - n0)});
+        pool.parallel_for(static_cast<int>(tasks.size()), [&](int ti, int) {
+            const Task& t = tasks[static_cast<size_t>(ti)];
+            const GemmOut& o = outs[t.out];
+            const float* a[8];
+            float v[8];
+            for (int m0 = 0; m0 < R; m0 += 8) {
+                const int mb = std::min(8, R - m0);
+                for (int m = 0; m < mb; ++m) a[m] = rot.data() + static_cast<size_t>(m0 + m) * Kp;
+                for (int n = t.n0; n < t.n0 + t.nr; ++n) {
+                    if (o.W.bits == 2) cq_dot_rows_n<2>(o.W, n, Kp, a, mb, v);
+                    else cq_dot_rows_n<4>(o.W, n, Kp, a, mb, v);
+                    for (int m = 0; m < mb; ++m) o.C[static_cast<size_t>(rows[m0 + m]) * o.ldc + n] = v[m] + (o.bias ? o.bias[n] : 0.0f);
+                }
+            }
+        });
+    }
+#endif
 }
 
 namespace {
@@ -1104,15 +1223,18 @@ void layer_norm_rows(ThreadPool& pool, const float* x, const float* w, const flo
 }
 
 // 頻率與角度照 transformers 的 float32 算法：inv_freq = 1 / θ^(2i/D)，angle = pos · inv_freq
-void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0) {
+namespace {
+// pos 為 nullptr 時第 p 列的位置是 pos0 + p，否則是 pos[p]
+void rope_rows(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0, const int* pos) {
     const Timed timed(&Profile::rope);
     const int half = D / 2;
     std::vector<float> inv(half);
     for (int i = 0; i < half; ++i) inv[i] = 1.0f / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(D));
     pool.parallel_for((L + 15) / 16, [&](int blk, int) {
         for (int p = blk * 16; p < std::min(L, blk * 16 + 16); ++p) {
+            const int where = pos ? pos[p] : pos0 + p;
             for (int i = 0; i < half; ++i) {
-                const float ang = static_cast<float>(pos0 + p) * inv[i];
+                const float ang = static_cast<float>(where) * inv[i];
                 const float c = std::cos(ang), s = std::sin(ang);
                 for (int h = 0; h < H; ++h) {
                     float* r = x + static_cast<size_t>(p) * ld + static_cast<size_t>(h) * D;
@@ -1123,6 +1245,15 @@ void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, floa
             }
         }
     });
+}
+}  // namespace
+
+void rope_neox(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, int pos0) {
+    rope_rows(pool, x, L, H, D, ld, theta, pos0, nullptr);
+}
+
+void rope_neox_pos(ThreadPool& pool, float* x, int L, int H, int D, int64_t ld, float theta, const int* pos) {
+    rope_rows(pool, x, L, H, D, ld, theta, 0, pos);
 }
 
 // ---------------------------------------------------------------- 注意力

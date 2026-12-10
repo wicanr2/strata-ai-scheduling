@@ -1,7 +1,8 @@
 """多引擎行程（decide_server 的 Engine、Pool、start_engines、parse_cpu_sets、BacklogServer 與 needle_server 的 spawn）的單元測試。
 
 用一個假引擎（標準函式庫的 Python 腳本）代替 strata-laya／strata-needle：
-啟動時印 INFO 與 READY，每行請求回一行 "R pid=<pid> cpus=<親和性> <原請求>"；請求是 "SLEEP s" 時先睡 s 秒。
+啟動時印 INFO（環境變數 FAKE_INFO 附加欄位）與 READY，每行請求回一行 "R pid=<pid> cpus=<親和性> <原請求>"；請求是 "SLEEP s" 時先睡 s 秒。
+needle_server 的 StepBatcher、SeqEngine 與 views 也在這裡測。
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ if flag:  # 第二次啟動起回 ERR：測試 start_engines 失敗時的收尾
     if n >= 1:
         print("ERR refuse", flush=True)
         sys.exit(1)
-print(f"INFO engine=fake-0 arch={arch} vocab=16", flush=True)
+print(f"INFO engine=fake-0 arch={arch} vocab=16" + os.environ.get("FAKE_INFO", ""), flush=True)
 print("READY 64", flush=True)
 for line in sys.stdin:
     line = line.rstrip("\n")
@@ -263,6 +264,114 @@ class EnginePoolTest(unittest.TestCase):
                 self.assertNotEqual(_field(w.engine.request("X"), "pid"), _field(svc.engine.request("X"), "pid"))
             finally:
                 w.engine.close()
+        finally:
+            svc.engine.close()
+
+    def _fake_needle(self, seqs: int, sleep: str = "0"):
+        os.environ["FAKE_SLEEP"], os.environ["FAKE_INFO"] = sleep, f" seqs={seqs}"
+        try:
+            return D.Engine(self.argv(arch="needle"))
+        finally:
+            del os.environ["FAKE_SLEEP"], os.environ["FAKE_INFO"]
+
+    def _submit_all(self, batcher, items, gap=0.05):
+        """items 是 (seq, 指令)，依序（間隔 gap 秒）從不同執行緒送出，回各自的回應或例外。"""
+        out = [None] * len(items)
+
+        def one(i):
+            try:
+                out[i] = batcher.submit(*items[i])
+            except Exception as e:  # noqa: BLE001
+                out[i] = e
+
+        ts = []
+        for i in range(len(items)):
+            t = threading.Thread(target=one, args=(i,))
+            t.start()
+            ts.append(t)
+            time.sleep(gap)
+        for t in ts:
+            t.join()
+        return out
+
+    def test_step_batcher_groups(self):
+        from serve import needle_server as N
+        e = self._fake_needle(4, "0.3")
+        try:
+            b = N.StepBatcher(e)
+            out = self._submit_all(b, [(0, "FEED 5"), (1, "FEED top=64 6"), (2, "TRUNC 3"), (3, "FEED 7,8")])
+            self.assertTrue(out[0].endswith(" FEED seq=0 5"), out[0])  # 第一筆來時沒有進行中的一輪：單筆 FEED
+            self.assertTrue(out[2].endswith(" TRUNC seq=2 3"), out[2])  # 其餘三筆在同一輪：TRUNC 逐筆送
+            self.assertTrue(out[1].endswith(" n=2 1/64:6"), out[1])     # 兩筆 FEED 合成 BATCH，各自的 top
+            self.assertTrue(out[3].endswith(" n=2 3/1:7,8"), out[3])
+            self.assertEqual((b.rounds, b.batched), (2, 1))
+        finally:
+            e.close()
+
+    def test_step_batcher_err_falls_back(self):
+        from serve import needle_server as N
+        e = self._fake_needle(4, "0.3")
+        try:
+            b = N.StepBatcher(e)
+            out = self._submit_all(b, [(0, "FEED 5"), (1, "FEED 6"), (2, "FEED bad"), (3, "FEED 7")])
+            self.assertTrue(out[1].endswith(" FEED seq=1 6"), out[1])  # BATCH 回 ERR 後逐筆 FEED
+            self.assertEqual(out[2], "ERR bad")
+            self.assertTrue(out[3].endswith(" FEED seq=3 7"), out[3])
+        finally:
+            e.close()
+
+    def test_step_batcher_many_threads(self):
+        """8 條序列各送 20 個指令，每個回應都是自己的。"""
+        from serve import needle_server as N
+        e = self._fake_needle(8, "0.002")
+        try:
+            b = N.StepBatcher(e)
+            bad = []
+
+            def worker(s):
+                for i in range(20):
+                    r = b.submit(s, f"FEED {100 * s + i}")
+                    if not (r.endswith(f" FEED seq={s} {100 * s + i}") or r.endswith(f" {s}/1:{100 * s + i}")):
+                        bad.append(r)
+
+            ts = [threading.Thread(target=worker, args=(s,)) for s in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            self.assertEqual(bad, [])
+            self.assertGreater(b.batched, 0)
+        finally:
+            e.close()
+
+    def test_needle_views(self):
+        from serve import needle_server as N
+        svc = N.NeedleService.__new__(N.NeedleService)
+        svc.engine = N.wrap_engine(self._fake_needle(3))
+        svc.cur, svc.tok, svc.vocab = [1, 2, 3], object(), 16
+        try:
+            vs = svc.views()
+            self.assertEqual([v.engine.seq for v in vs], [0, 1, 2])
+            self.assertEqual(len({id(v.engine.batcher) for v in vs}), 1)
+            self.assertEqual([v.cur for v in vs], [[1, 2, 3], [], []])
+            self.assertTrue(vs[2].engine.request("RESET").endswith(" RESET seq=2"))
+            os.environ["FAKE_INFO"] = " seqs=3"  # 真的引擎由 argv 的 --seqs 決定；假引擎由環境變數
+            try:
+                w = svc.spawn()  # 另一個引擎行程，有自己的批次器
+            finally:
+                del os.environ["FAKE_INFO"]
+            try:
+                self.assertIsNot(w.engine.batcher, svc.engine.batcher)
+                self.assertEqual(len(w.views()), 3)
+            finally:
+                w.engine.close()
+            plain = N.NeedleService.__new__(N.NeedleService)
+            plain.engine = N.wrap_engine(self._fake_needle(1))
+            try:
+                self.assertIsInstance(plain.engine, D.Engine)  # seqs=1：不經批次器
+                self.assertEqual(plain.views(), [plain])
+            finally:
+                plain.engine.close()
         finally:
             svc.engine.close()
 

@@ -231,6 +231,82 @@ void check_multi(ThreadPool& pool, std::mt19937& rng, int M, int K, const std::v
     fails += !ok;
 }
 
+// gemm_multi_rows1：A 的 R 列（散在 M 列裡）各自與 M = 1 的 gemm_multi 逐位元相同。shapes 是（位元數，列數），
+// 位元數 3 的權重不能走 GEMV，測逐列退回 gemm 的路徑；group 不同的兩組測分組旋轉。
+void check_rows1(ThreadPool& pool, std::mt19937& rng, int R, int K, const std::vector<std::tuple<int, int, int>>& shapes) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_int_distribution<int> byte(0, 255);
+    const int M = R * 2 + 3;  // 選中的列散在較多的列裡
+    struct Mat {
+        std::vector<uint8_t> idx;
+        std::vector<uint16_t> norms;
+        std::vector<float> cb, bias, C1, C2;
+        WRef W;
+    };
+    std::vector<Mat> mats(shapes.size());
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const auto [bits, N, G] = shapes[i];
+        const int Kp = (K + G - 1) / G * G;
+        Mat& m = mats[i];
+        const int64_t ld = (static_cast<int64_t>(Kp) * bits + 7) / 8;
+        m.idx.resize(static_cast<size_t>(N) * ld + 8);
+        for (auto& b : m.idx) b = static_cast<uint8_t>(byte(rng));
+        m.norms.resize(static_cast<size_t>(N) * (Kp / G));
+        for (auto& v : m.norms) v = to_f16(0.02f + 0.01f * std::abs(nd(rng)));
+        m.cb.resize(1u << bits);
+        for (auto& x : m.cb) x = nd(rng);
+        m.bias.resize(N);
+        for (auto& x : m.bias) x = nd(rng);
+        m.C1.assign(static_cast<size_t>(M) * N, 0.0f);
+        m.C2.assign(static_cast<size_t>(M) * N, 0.0f);
+        m.W.type = WType::CQ;
+        m.W.p = m.idx.data();
+        m.W.ld = ld;
+        m.W.norms = m.norms.data();
+        m.W.codebook = m.cb.data();
+        m.W.bits = bits;
+        m.W.group = G;
+    }
+    std::vector<float> A(static_cast<size_t>(M) * K);
+    for (auto& x : A) x = nd(rng);
+    std::vector<int> all(static_cast<size_t>(M));
+    for (int i = 0; i < M; ++i) all[static_cast<size_t>(i)] = i;
+    std::shuffle(all.begin(), all.end(), rng);
+    std::vector<int> rows(all.begin(), all.begin() + R);
+    for (int r : rows) {
+        std::vector<GemmOut> one;
+        for (auto& m : mats) {
+            const int N = static_cast<int>(m.bias.size());
+            one.push_back({m.W, N, m.bias.data(), m.C1.data() + static_cast<size_t>(r) * N, N});
+        }
+        gemm_multi(pool, 1, K, A.data() + static_cast<size_t>(r) * K, K, one.data(), static_cast<int>(one.size()));
+    }
+    std::vector<GemmOut> outs;
+    for (auto& m : mats) outs.push_back({m.W, static_cast<int>(m.bias.size()), m.bias.data(), m.C2.data(), static_cast<int64_t>(m.bias.size())});
+    gemm_multi_rows1(pool, R, rows.data(), K, A.data(), K, outs.data(), static_cast<int>(outs.size()));
+    bool ok = true;
+    for (auto& m : mats) ok &= std::memcmp(m.C1.data(), m.C2.data(), sizeof(float) * m.C1.size()) == 0;
+    std::printf("gemm_multi_rows1 R=%2d K=%4d mats=%zu: %s\n", R, K, mats.size(), ok ? "ok (bitwise)" : "FAIL");
+    fails += !ok;
+}
+
+// rope_neox_pos：每一列與 rope_neox 在同一位置的結果逐位元相同
+void check_rope_pos(ThreadPool& pool, std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int L = 37, H = 12, D = 48;
+    std::vector<int> pos(L);
+    std::uniform_int_distribution<int> pd(0, 5000);
+    for (auto& p : pos) p = pd(rng);
+    std::vector<float> x(static_cast<size_t>(L) * H * D);
+    for (auto& v : x) v = nd(rng);
+    std::vector<float> a = x, b = x;
+    rope_neox_pos(pool, a.data(), L, H, D, H * D, 10000.0f, pos.data());
+    for (int p = 0; p < L; ++p) rope_neox(pool, b.data() + static_cast<size_t>(p) * H * D, 1, H, D, H * D, 10000.0f, pos[static_cast<size_t>(p)]);
+    const bool ok = std::memcmp(a.data(), b.data(), sizeof(float) * a.size()) == 0;
+    std::printf("rope_neox_pos: %s\n", ok ? "ok (bitwise)" : "FAIL");
+    fails += !ok;
+}
+
 // attention_causal 的解碼（Tq = 1）：與 double 精度的參考比，|誤差| ≤ 1e-5·max|v|
 void check_decode(ThreadPool& pool, std::mt19937& rng, int p0, int window) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -370,6 +446,11 @@ int main(int argc, char** argv) {
         check_multi(pool, rng, M, 3072, {{2, 4}, {2, 4}, {2, 16}});
         check_multi(pool, rng, M, 700, {{2, 33}, {4, 7}});
     }
+    for (int R : {1, 2, 5, 8, 9, 16}) {
+        check_rows1(pool, rng, R, 768, {{2, 576, 128}, {2, 96, 128}, {4, 768, 128}});
+        check_rows1(pool, rng, R, 700, {{2, 33, 128}, {4, 7, 128}, {2, 20, 64}, {3, 17, 128}});
+    }
+    check_rope_pos(pool, rng);
     check_gemm(pool, rng, WType::F32, 5, 40, 100, true, false);  // M < 16：原本的路徑
     for (auto [L, hw, mask] : {std::tuple{16, -1, false}, {50, -1, false}, {128, 64, false}, {300, 64, true}, {1024, -1, false}, {1024, 64, false},
                                {257, -1, true}})

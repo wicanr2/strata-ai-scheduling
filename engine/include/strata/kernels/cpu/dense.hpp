@@ -65,6 +65,7 @@ private:
     std::atomic<int> running_{0};
     std::atomic<uint64_t> generation_{0};
     std::atomic<bool> stop_{false};
+    std::vector<double> busy_;  // P4 診斷用：profile().on 時各工作者這一代在任務迴圈內的時間（毫秒）
 };
 
 enum class WType : uint8_t { F32, BF16, F16, CQ };
@@ -89,6 +90,9 @@ struct Profile {
     bool on = false;
     double gemm = 0, attention = 0, norm = 0, rope = 0;
     long gemm_calls = 0, pfor_calls = 0;  // pfor_calls：真正分派到執行緒池的 parallel_for 次數
+    // P4 診斷用（不併入）：parallel_for 的牆鐘乘執行緒數、各執行緒在任務迴圈內的時間總和（毫秒）；最近一次打包 GEMM 的切法
+    double pfor_span = 0, pfor_busy = 0;
+    int last_mb = 0, last_pb = 0, last_tasks = 0;
 };
 Profile& profile();
 

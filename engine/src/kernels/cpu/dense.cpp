@@ -49,6 +49,7 @@ bool spin_until(Pred pred) {
 }  // namespace
 
 ThreadPool::ThreadPool(int threads) : threads_(std::max(1, threads)) {
+    busy_.assign(static_cast<size_t>(threads_), 0.0);
     for (int i = 1; i < threads_; ++i) pool_.emplace_back([this, i] { worker(i); });
 }
 
@@ -74,7 +75,10 @@ void ThreadPool::worker(int id) {
         if (stop_.load(std::memory_order_relaxed)) return;
         const std::function<void(int, int)>* fn = fn_;
         const int n = n_;
+        const bool prof = profile().on;  // P4 診斷用
+        const auto a = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (int i; (i = next_.fetch_add(1)) < n;) (*fn)(i, id);
+        if (prof) busy_[static_cast<size_t>(id)] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         if (running_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             std::lock_guard<std::mutex> lk(mu_);
             done_.notify_one();
@@ -86,11 +90,21 @@ void ThreadPool::worker(int id) {
 // 也不會有上一代的工作者還在讀 fn_、n_、next_。
 void ThreadPool::parallel_for(int n, const std::function<void(int, int)>& fn) {
     if (n <= 0) return;
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
     if (threads_ == 1 || n == 1) {
+        const bool prof = profile().on && threads_ > 1;  // P4 診斷用：其他執行緒閒著
+        const auto a = prof ? clk::now() : clk::time_point{};
         for (int i = 0; i < n; ++i) fn(i, 0);
+        if (prof) {
+            const double w = ms(clk::now() - a);
+            profile().pfor_busy += w, profile().pfor_span += w * threads_;
+        }
         return;
     }
-    if (profile().on) ++profile().pfor_calls;
+    const bool prof = profile().on;
+    if (prof) ++profile().pfor_calls;
+    const auto t0 = prof ? clk::now() : clk::time_point{};
     {
         std::lock_guard<std::mutex> lk(mu_);
         fn_ = &fn;
@@ -100,11 +114,18 @@ void ThreadPool::parallel_for(int n, const std::function<void(int, int)>& fn) {
         generation_.fetch_add(1, std::memory_order_release);
     }
     start_.notify_all();
+    const auto ta = prof ? clk::now() : clk::time_point{};
     for (int i; (i = next_.fetch_add(1)) < n;) fn(i, 0);
+    const auto tb = prof ? clk::now() : clk::time_point{};
     auto done = [&] { return running_.load(std::memory_order_acquire) == 0; };
     if (!spin_until(done)) {
         std::unique_lock<std::mutex> lk(mu_);
         done_.wait(lk, done);
+    }
+    if (prof) {
+        double b = ms(tb - ta);
+        for (int i = 1; i < threads_; ++i) b += busy_[static_cast<size_t>(i)];
+        profile().pfor_busy += b, profile().pfor_span += ms(clk::now() - t0) * threads_;
     }
     fn_ = nullptr;
 }
@@ -973,6 +994,19 @@ GemmPart gemm_part(int M, int N, int K, int threads) {
         int M, N, K, threads;
         GemmPart part;
     };
+    // P4 診斷用（不併入）：STRATA_GEMM_OLDPART=1 改回原本的切法（PB 從 8 減半到任務數至少是執行緒數的 4 倍，不夠才縮 MB）
+    static const bool old = [] {
+        const char* e = std::getenv("STRATA_GEMM_OLDPART");
+        return e && *e && *e != '0';
+    }();
+    if (old) {
+        const int nmb = (M + 5) / 6, np = (N + kNR - 1) / kNR;
+        int MB = std::max(1, std::min(nmb, (1 << 20) / (6 * K * 4))), PB = 8;
+        auto ntask = [&] { return ((nmb + MB - 1) / MB) * ((np + PB - 1) / PB); };
+        while (ntask() < 4 * threads && PB > 1) PB /= 2;
+        while (ntask() < 4 * threads && MB > 1) MB = (MB + 1) / 2;
+        return {MB, PB};
+    }
     static thread_local std::vector<Entry> cache;
     for (const Entry& e : cache)
         if (e.M == M && e.N == N && e.K == K && e.threads == threads) return e.part;
@@ -1019,6 +1053,7 @@ void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t 
     const int MB = part.MB, PB = part.PB;
     const int tm = (nmb + MB - 1) / MB, tn = (np + PB - 1) / PB;
     static thread_local std::vector<float> Ap;
+    if (profile().on) profile().last_mb = MB, profile().last_pb = PB, profile().last_tasks = tm * tn;  // P4 診斷用
     Ap.resize(static_cast<size_t>(nmb) * K * 6);
     float* const ap = Ap.data();  // Ap 是呼叫端執行緒的 thread_local，工作執行緒只能經由這個指標存取
     pool.parallel_for((nmb + 7) / 8, [&](int t, int) {

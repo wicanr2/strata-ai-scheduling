@@ -9,7 +9,7 @@
 //   ThreadPool：連續大量 parallel_for，每個任務恰好執行一次。
 //   attention_bidir：與 double 精度的直接計算比，最大絕對誤差 ≤ 1e-5（全域、滑動視窗、部分鍵無效）。
 // 用法：strata-dense-test [threads]，全部通過時印 PASS 並以 0 結束。
-//       strata-dense-test bench M N K threads iters：量 F16 權重 gemm 的速率。
+//       strata-dense-test bench M N K threads iters [coff [add]]：量 F16 權重 gemm 的速率（參數見 gemm_bench）。
 #include "strata/kernels/cpu/dense.hpp"
 
 #include <cmath>
@@ -364,12 +364,26 @@ void check_gelu(std::mt19937& rng) {
     fails += !ok;
 }
 
-// strata-dense-test bench M N K threads iters：F16 權重的 gemm 速率（GMAC/s，取中位數）
-int gemm_bench(int M, int N, int K, int threads, int iters) {
+// strata-dense-test bench M N K threads iters [coff [add]]：F16 權重的 gemm 速率（GMAC/s，取中位數）
+// coff：C 的起點相對 64 位元組邊界的位移（位元組，4 的倍數）；省略或 -1 時 C 是一般的 std::vector（glibc 決定位址）。
+// add：1 時以 add 模式累加進 C。
+// P4 診斷用（不併入）：另印 util（parallel_for 內各執行緒在任務迴圈的時間 ÷ 牆鐘 × 執行緒數）、
+// busy_gmac（每條執行緒在任務迴圈內的速率）、serial_ms（gemm 牆鐘減去 parallel_for 牆鐘）與切法。
+int gemm_bench(int M, int N, int K, int threads, int iters, int coff, bool add) {
     ThreadPool pool(threads);
     std::mt19937 rng(1);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> A(static_cast<size_t>(M) * K), C(static_cast<size_t>(M) * N);
+    std::vector<float> A(static_cast<size_t>(M) * K), Cv;
+    FVec Ca;
+    float* C;
+    if (coff < 0) {
+        Cv.resize(static_cast<size_t>(M) * N);
+        C = Cv.data();
+    } else {
+        Ca.resize(static_cast<size_t>(M) * N + 16);
+        C = Ca.data() + coff / 4;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i) C[i] = add ? nd(rng) : 0.0f;
     std::vector<uint16_t> W16(static_cast<size_t>(N) * K);
     for (auto& x : A) x = nd(rng);
     for (auto& x : W16) x = to_f16(nd(rng) * 0.05f);
@@ -377,24 +391,39 @@ int gemm_bench(int M, int N, int K, int threads, int iters) {
     W.type = WType::F16;
     W.ld = K;
     W.p = W16.data();
-    std::vector<double> t;
+    std::vector<double> t, util, busy, serial;
+    Profile& pr = profile();
+    pr.on = true;
     for (int i = 0; i <= iters; ++i) {
+        pr.pfor_span = pr.pfor_busy = 0;
         const auto t0 = std::chrono::steady_clock::now();
-        gemm(pool, M, N, K, A.data(), K, W, nullptr, C.data(), N, false);
+        gemm(pool, M, N, K, A.data(), K, W, nullptr, C, N, add);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (i) t.push_back(s);
+        if (!i) continue;
+        t.push_back(s);
+        util.push_back(threads > 1 ? pr.pfor_busy / pr.pfor_span : 1.0);
+        const double busy_s = threads > 1 ? pr.pfor_busy * 1e-3 : s;
+        busy.push_back(double(M) * N * K / busy_s / 1e9);  // 每條執行緒在任務迴圈內的 GMAC/s
+        serial.push_back(threads > 1 ? s * 1e3 - pr.pfor_span / threads : 0.0);
     }
-    std::sort(t.begin(), t.end());
-    const double med = t[t.size() / 2];
-    std::printf("gemm M=%d N=%d K=%d threads=%d median_ms=%.3f gmac_s=%.1f\n", M, N, K, threads, med * 1e3, double(M) * N * K / med / 1e9);
+    pr.on = false;
+    auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const double m = med(t);
+    std::printf("gemm M=%d N=%d K=%d threads=%d median_ms=%.3f gmac_s=%.1f coff=%d c_mod64=%d add=%d util=%.3f busy_gmac=%.1f serial_ms=%.4f MB=%d PB=%d tasks=%d\n",
+                M, N, K, threads, m * 1e3, double(M) * N * K / m / 1e9, coff, static_cast<int>(reinterpret_cast<uintptr_t>(C) % 64), add ? 1 : 0,
+                med(util), med(busy), med(serial), pr.last_mb, pr.last_pb, pr.last_tasks);
     return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 7 && std::string(argv[1]) == "bench")
-        return gemm_bench(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]), std::stoi(argv[6]));
+    if (argc >= 7 && argc <= 9 && std::string(argv[1]) == "bench")
+        return gemm_bench(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]), std::stoi(argv[6]), argc > 7 ? std::stoi(argv[7]) : -1,
+                          argc > 8 && std::stoi(argv[8]) != 0);
     const int threads = argc > 1 ? std::stoi(argv[1]) : 4;
     ThreadPool pool(threads);
     std::mt19937 rng(20261207);

@@ -959,19 +959,64 @@ void pack_a6(const float* A, int64_t lda, int rows, int K, float* out) {
         for (int r = 0; r < 6; ++r) out[static_cast<size_t>(k) * 6 + r] = r < rows ? A[static_cast<size_t>(r) * lda + k] : 0.0f;
 }
 
+// gemm_packed 的任務切法：MB 個 6 列組 × PB 個 16 欄組。
+// MB 先取到 A 區塊（MB·6·K 個 float）約 1 MB、留得住 L2 的大小；PB = 1 時任務數仍不到執行緒數的 4 倍才縮 MB。
+// PB 在 1 到 8 之間挑：任務依編號由最早空出的執行緒取用（ThreadPool 的動態分配），模擬各 PB 的完成時間，
+// 每個 panel 的工作量算成「打包 1 份 + 6 列組數份 6×16×K 微核心」。取完成時間最短的；相差 0.5% 以內時，
+// 取任務數至少是執行緒數 2 倍的最大 PB，都不到 2 倍就取最大 PB。
+// 只依任務數縮 PB 時，例如 M = 260、N = 2304 在 8 條執行緒得到 36 個同大小的任務，最後一輪只有 4 條執行緒有事做。
+struct GemmPart {
+    int MB, PB;
+};
+GemmPart gemm_part(int M, int N, int K, int threads) {
+    struct Entry {
+        int M, N, K, threads;
+        GemmPart part;
+    };
+    static thread_local std::vector<Entry> cache;
+    for (const Entry& e : cache)
+        if (e.M == M && e.N == N && e.K == K && e.threads == threads) return e.part;
+    const int nmb = (M + 5) / 6, np = (N + kNR - 1) / kNR;
+    int MB = std::max(1, std::min(nmb, (1 << 20) / (6 * K * 4)));
+    while (((nmb + MB - 1) / MB) * np < 4 * threads && MB > 1) MB = (MB + 1) / 2;
+    const int tm = (nmb + MB - 1) / MB;
+    std::vector<double> finish(static_cast<size_t>(threads));
+    double span[9] = {};
+    int ntask[9] = {};
+    for (int PB = 1; PB <= 8; ++PB) {
+        const int tn = (np + PB - 1) / PB;
+        std::fill(finish.begin(), finish.end(), 0.0);
+        for (int t = 0; t < tm * tn; ++t) {
+            const int mb0 = (t / tn) * MB, mbs = std::min(nmb, mb0 + MB) - mb0, p0 = (t % tn) * PB, ps = std::min(np, p0 + PB) - p0;
+            auto it = std::min_element(finish.begin(), finish.end());
+            *it += static_cast<double>(ps) * (1 + mbs);
+        }
+        span[PB] = *std::max_element(finish.begin(), finish.end());
+        ntask[PB] = tm * tn;
+    }
+    const double best = *std::min_element(span + 1, span + 9);
+    int pick = 0, pick_any = 0;
+    for (int PB = 1; PB <= 8; ++PB) {
+        if (span[PB] > best * 1.005) continue;
+        pick_any = PB;
+        if (ntask[PB] >= 2 * threads) pick = PB;
+    }
+    const GemmPart part{MB, pick ? pick : pick_any};
+    if (cache.size() >= 32) cache.clear();  // Needle 3 的 prefill 長度每次不同，快取不讓它無限長
+    cache.push_back({M, N, K, threads, part});
+    return part;
+}
+
 void gemm_packed(ThreadPool& pool, int M, int N, int K, const float* A, int64_t lda, const WRef& W, const float* bias, float* C, int64_t ldc,
                  bool add) {
 #ifdef SD_X86
     const int nmb = (M + 5) / 6, np = (N + kNR - 1) / kNR;
-    // 任務：MB 個 6 列組 × PB 個 16 欄組。MB 先取到 A 區塊（MB·6·K 個 float）約 1 MB、留得住 L2 的大小，
-    // PB 再縮到任務數至少是執行緒數的 4 倍，不夠才縮 MB。
+    // 任務切法見 gemm_part。
     // 每個任務自己打包要用的 B panel（K×16），打包完就在 L1／L2 裡用掉，不把整個 W 展開成 FP32 寫回記憶體；
     // M 切成 tm 塊時同一個 panel 會打包 tm 次，來源是 L3 裡的原始權重。
     // add 時乘積先在任務自己的 6×16 區塊緩衝累加，K 全部做完才加進 C（與先算進暫存陣列再加的結果逐位元相同）。
-    int MB = std::max(1, std::min(nmb, (1 << 20) / (6 * K * 4))), PB = 8;
-    auto ntask = [&] { return ((nmb + MB - 1) / MB) * ((np + PB - 1) / PB); };
-    while (ntask() < 4 * pool.size() && PB > 1) PB /= 2;
-    while (ntask() < 4 * pool.size() && MB > 1) MB = (MB + 1) / 2;
+    const GemmPart part = gemm_part(M, N, K, pool.size());
+    const int MB = part.MB, PB = part.PB;
     const int tm = (nmb + MB - 1) / MB, tn = (np + PB - 1) / PB;
     static thread_local std::vector<float> Ap;
     Ap.resize(static_cast<size_t>(nmb) * K * 6);

@@ -10,13 +10,33 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
 namespace strata::cpu {
+
+// 起點對齊 64 位元組（快取線）的配置器。GEMM 沿 N 切任務，每個任務寫 C 的一段 16 個 float（64 位元組）寬的欄；
+// C 的列起點對齊快取線、ldc 是 16 的倍數時，相鄰任務寫的欄不會落在同一條快取線。
+// glibc 的 malloc 只保證 16 位元組對齊，經 mmap 配置的大塊起點是 16 mod 64。
+template <class T>
+struct Aligned64 {
+    using value_type = T;
+    Aligned64() = default;
+    template <class U>
+    Aligned64(const Aligned64<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{64})); }
+    void deallocate(T* p, size_t) noexcept { ::operator delete(p, std::align_val_t{64}); }
+    template <class U>
+    bool operator==(const Aligned64<U>&) const noexcept {
+        return true;
+    }
+};
+using FVec = std::vector<float, Aligned64<float>>;
 
 // 常駐執行緒池。parallel_for 由呼叫端執行緒一起分擔工作，做完才返回；任務以 atomic 計數器動態分配。
 class ThreadPool {

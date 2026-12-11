@@ -285,8 +285,9 @@ bool Model::score_batch(const std::vector<Seq>& seqs, std::vector<Result>& outs,
     const auto t0 = std::chrono::steady_clock::now();
     const int T = off[n], KT = koff[n];
     const size_t Td = static_cast<size_t>(T) * d;
-    std::vector<float> x(Td), h(Td), qkv(static_cast<size_t>(T) * 3 * d), att(Td);
-    std::vector<float> up(static_cast<size_t>(T) * std::max(2 * c.inter, c.head_ffn)), g(static_cast<size_t>(T) * c.inter);
+    // 寫入 GEMM 輸出的緩衝對齊快取線（cpu::FVec），避免相鄰任務共用快取線
+    cpu::FVec x(Td), h(Td), qkv(static_cast<size_t>(T) * 3 * d), att(Td);
+    cpu::FVec up(static_cast<size_t>(T) * std::max(2 * c.inter, c.head_ffn)), g(static_cast<size_t>(T) * c.inter);
     auto rows = [&](float* base, int i, int width) { return base + static_cast<size_t>(off[i]) * width; };
     auto len = [&](int i) { return off[i + 1] - off[i]; };
 
